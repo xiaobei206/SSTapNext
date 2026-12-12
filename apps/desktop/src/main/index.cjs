@@ -220,11 +220,15 @@ function isSubscriptionRecord(item) {
 }
 
 function isSpeedResult(item) {
-  return Boolean(item && typeof item.testedAt === 'string'
-    && Number.isFinite(item.averageMbps) && Number.isFinite(item.peakMbps)
-    && Number.isFinite(item.latencyMs) && Number.isFinite(item.bytes)
-    && Number.isInteger(item.threads) && typeof item.nodeId === 'string'
-    && typeof item.nodeName === 'string');
+  if (!item || typeof item.testedAt !== 'string' || typeof item.url !== 'string'
+    || !Number.isFinite(item.averageMbps) || !Number.isFinite(item.peakMbps)
+    || !Number.isFinite(item.latencyMs) || !Number.isFinite(item.bytes)
+    || !Number.isInteger(item.threads) || typeof item.nodeId !== 'string'
+    || typeof item.nodeName !== 'string') return false;
+  try {
+    const parsed = new URL(item.url);
+    return ['http:', 'https:'].includes(parsed.protocol) && !parsed.username && !parsed.password;
+  } catch { return false; }
 }
 
 function findSingBoxExecutable() {
@@ -331,6 +335,16 @@ function getBatchNodeTester() {
   return batchNodeTester;
 }
 
+async function renameWithRetry(source, target) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try { await fs.rename(source, target); return; }
+    catch (error) {
+      if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code) || attempt === 3) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 50 * (attempt + 1)));
+    }
+  }
+}
+
 async function persistState() {
   saveQueue = saveQueue.catch(() => {}).then(async () => {
     const state = await loadState();
@@ -352,7 +366,7 @@ async function persistState() {
     await fs.mkdir(path.dirname(file), { recursive: true });
     try {
       await fs.writeFile(temp, envelope, { encoding: 'utf8', mode: 0o600 });
-      await fs.rename(temp, file);
+      await renameWithRetry(temp, file);
       if (trafficRevision === trafficRevisionAtSnapshot) {
         trafficDirty = false;
         if (trafficPersistTimer) clearTimeout(trafficPersistTimer);
@@ -361,7 +375,7 @@ async function persistState() {
         trafficDirty = true;
       }
     } finally {
-      try { await fs.unlink(temp); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      await fs.unlink(temp).catch(() => {});
     }
   });
   return saveQueue;
@@ -499,7 +513,13 @@ async function fetchSubscription(urlString) {
 }
 
 async function addSubscription(url, name) {
-  const normalizedUrl = new URL(String(url).trim()).toString();
+  const trimmed = String(url || '').trim();
+  if (!trimmed || trimmed.length > 2048) throw new Error('订阅地址不能为空且不能超过 2048 个字符');
+  let parsedUrl;
+  try { parsedUrl = new URL(trimmed); } catch { throw new Error('订阅地址不是有效 URL'); }
+  if (!['http:', 'https:'].includes(parsedUrl.protocol)) throw new Error('订阅地址仅允许 HTTP 或 HTTPS');
+  if (parsedUrl.username || parsedUrl.password) throw new Error('请勿把账号密码嵌入订阅 URL');
+  const normalizedUrl = parsedUrl.toString();
   const state = await loadState();
   if (state.subscriptions.some((item) => item.url === normalizedUrl)) throw new Error('这个订阅地址已经存在');
   const body = await fetchSubscription(normalizedUrl);
@@ -557,11 +577,26 @@ async function refreshSubscription(id) {
   }
 }
 
+function assertNodeNotActive(nodeId) {
+  const id = String(nodeId || '');
+  const tunStatus = tunController?.getStatus();
+  if (tunStatus?.nodeId === id && ['requested', 'awaiting_uac', 'starting', 'running', 'stopping', 'cleanup_error'].includes(tunStatus.status)) {
+    throw new Error('该节点正在被系统 TUN 使用，请先断开系统代理，再删除节点。');
+  }
+  const coreStatus = coreController?.getStatus();
+  if (coreStatus?.nodeId === id && ['starting', 'connected', 'stopping'].includes(coreStatus.status)) {
+    throw new Error('该节点正在启动或连接中，请先断开代理，再删除节点。');
+  }
+}
+
 async function removeSubscription(id) {
   const state = await loadState();
   const index = state.subscriptions.findIndex((item) => item.id === id);
   if (index < 0) throw new Error('找不到该订阅');
-  state.nodes = removeSource(state.nodes, `subscription:${id}`);
+  const remaining = removeSource(state.nodes, `subscription:${id}`);
+  const remainingIds = new Set(remaining.map((node) => node.id));
+  for (const node of state.nodes) if (!remainingIds.has(node.id)) assertNodeNotActive(node.id);
+  state.nodes = remaining;
   state.subscriptions.splice(index, 1);
   await persistState();
   return state;
@@ -757,15 +792,9 @@ ipcMain.handle('sstap:settings-save', async (event, patch) => {
 });
 ipcMain.handle('sstap:node-delete', async (event, id) => {
   assertTrustedRenderer(event);
-  const tunStatus = tunController?.getStatus();
-  if (tunStatus?.nodeId === String(id || '') && ['requested', 'awaiting_uac', 'starting', 'running', 'stopping', 'cleanup_error'].includes(tunStatus.status)) {
-    throw new Error('该节点正在被系统 TUN 使用，请先断开系统代理，再删除节点。');
-  }
-  const coreStatus = coreController?.getStatus();
-  if (coreStatus?.nodeId === String(id || '') && ['starting', 'connected', 'stopping'].includes(coreStatus.status)) {
-    throw new Error('该节点正在启动或连接中，请先断开代理，再删除节点。');
-  }
   return serializeMutation(async () => {
+    if (speedTestRunning || batchNodeTester?.isRunning) throw new Error('测速正在运行，请等待或取消测速，再删除节点。');
+    assertNodeNotActive(id);
     const state = await loadState();
     state.nodes = state.nodes.filter((node) => node.id !== id);
     await persistState();
@@ -818,6 +847,11 @@ ipcMain.handle('sstap:tun-connect', async (event, nodeId) => {
   const localStatus = getCoreController().getStatus();
   if (['connected', 'starting', 'stopping'].includes(localStatus.status)) throw new Error('本地代理核心正在运行。请先断开本地代理，再启动系统 TUN，避免两个会话同时争用网络。');
   const state = await loadState();
+  if (appIsQuitting) throw new Error('软件正在退出，已阻止新的系统代理连接。');
+  if (speedTestRunning || batchNodeTester?.isRunning) throw new Error('测速正在运行，请等测速结束后再启动系统代理。');
+  if (ruleLibraryUpdating) throw new Error('SSTap 规则库已开始更新，请稍后再启动系统 TUN。');
+  const latestLocalStatus = getCoreController().getStatus();
+  if (['connected', 'starting', 'stopping'].includes(latestLocalStatus.status)) throw new Error('本地代理核心正在运行，请先断开再启动 TUN。');
   if (ruleLibraryUpdating) throw new Error('SSTap 规则库已开始更新，请稍后再启动系统 TUN。');
   const node = state.nodes.find((item) => item.id === String(nodeId || ''));
   if (!node) throw new Error('找不到所选节点，请重新选择。');
@@ -920,6 +954,9 @@ ipcMain.handle('sstap:batch-test-start', async (event, request) => {
   const nodeIds = [...new Set(request.nodeIds.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= 128))];
   if (nodeIds.length !== request.nodeIds.length) throw new Error('节点选择中包含重复或无效 ID。');
   const state = await loadState();
+  if (appIsQuitting) throw new Error('软件正在退出，已阻止新的批量测速请求。');
+  if (speedTestRunning || batchNodeTester?.isRunning) throw new Error('当前已有测速任务正在运行。');
+  if (isTunNetworkStateUnsafe(getTunController().getStatus())) throw new Error('系统 TUN 正在接管流量或尚未完成清理；请先安全断开系统代理，再执行独立节点批量测速。');
   const nodeMap = new Map(state.nodes.map((node) => [node.id, node]));
   const missing = nodeIds.filter((id) => !nodeMap.has(id));
   if (missing.length) throw new Error('部分待测节点已不存在，请刷新节点列表后重试。');
@@ -960,7 +997,7 @@ app.on('before-quit', (event) => {
   const tunStatus = tunController?.getStatus();
   const localNeedsStop = localStatus && ['connected', 'starting', 'stopping'].includes(localStatus.status);
   const tunNeedsStop = tunStatus && !['disconnected', 'stopped', 'stopped_with_warning'].includes(tunStatus.status);
-  if (localNeedsStop || tunNeedsStop || batchNeedsStop || trafficDirty || trafficPersistTimer) {
+  if (localNeedsStop || tunNeedsStop || batchNeedsStop || trafficDirty || trafficPersistTimer || saveQueue) {
     event.preventDefault();
     quitAfterCoreStop = true;
     Promise.allSettled([
@@ -970,7 +1007,8 @@ app.on('before-quit', (event) => {
     ]).then((results) => {
       for (const result of results) if (result.status === 'rejected') console.error('[SSTap Next] 网络会话退出清理失败：', result.reason);
     }).finally(async () => {
-      await flushTrafficStats();
+      try { await flushTrafficStats(); } catch (error) { console.error('[SSTap Next] 退出前流量统计刷新失败：', error); }
+      await saveQueue.catch(() => {});
       app.quit();
     });
   }
