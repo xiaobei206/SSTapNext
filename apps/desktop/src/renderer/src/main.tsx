@@ -423,11 +423,18 @@ function App() {
   if (loading) return <div className="boot-screen"><div className="brand-mark">S</div><div className="boot-title">SSTap Next</div><div className="boot-subtitle">正在读取本地配置…</div></div>;
   if (!state) return <div className="boot-screen"><div className="boot-title">无法读取本地数据</div><p>{error}</p></div>;
 
-  const coreLabel = tunStatus.connected ? `系统 TUN 运行中 · ${tunStatus.mode || 'global'}` : coreStatus.connected ? `本地代理运行中 · ${coreStatus.proxyPort}`
-    : coreStatus.status === 'starting' ? '核心正在启动…'
-      : coreStatus.status === 'stopping' ? '正在断开…'
-        : coreStatus.status === 'error' ? '核心连接失败'
-          : (coreInfo.installed ? '核心已安装' : '尚未安装 sing-box');
+  const anyConnected = Boolean(tunStatus.connected || coreStatus.connected);
+  const anyError = ['cleanup_error', 'error'].includes(tunStatus.status) || coreStatus.status === 'error';
+  const coreLabel = tunStatus.connected ? `系统 TUN 运行中 · ${tunStatus.mode || 'global'}`
+    : tunStatus.status === 'cleanup_error' ? 'TUN 清理异常（已锁定）'
+      : tunStatus.status === 'awaiting_uac' ? '等待 UAC 授权…'
+        : tunStatus.status === 'starting' ? '系统 TUN 正在启动…'
+          : tunStatus.status === 'stopping' ? '系统 TUN 正在断开…'
+            : coreStatus.connected ? `本地代理运行中 · ${coreStatus.proxyPort}`
+              : coreStatus.status === 'starting' ? '核心正在启动…'
+                : coreStatus.status === 'stopping' ? '正在断开…'
+                  : anyError ? '核心连接失败'
+                    : (coreInfo.installed ? '核心已安装' : '尚未安装 sing-box');
 
   return (
     <div className="app-shell">
@@ -448,7 +455,7 @@ function App() {
       </aside>
 
       <main className="main-area">
-        <header className="topbar"><div><div className="eyebrow">SSTAP NEXT / WINDOWS</div><div className="page-title">{{ home: '连接中心', nodes: '节点管理', rules: '分流模式', speed: '节点测速', settings: '软件设置' }[page]}</div></div><div className="topbar-right"><span className={`core-status ${coreStatus.connected ? 'connected' : ''} ${coreStatus.status === 'error' ? 'error' : ''}`}><i />{coreLabel}</span><div className="avatar">SN</div></div></header>
+        <header className="topbar"><div><div className="eyebrow">SSTAP NEXT / WINDOWS</div><div className="page-title">{{ home: '连接中心', nodes: '节点管理', rules: '分流模式', speed: '节点测速', settings: '软件设置' }[page]}</div></div><div className="topbar-right"><span className={`core-status ${anyConnected ? 'connected' : ''} ${anyError ? 'error' : ''}`}><i />{coreLabel}</span><div className="avatar">SN</div></div></header>
 
         {notice && <div className="notice"><span>✓</span><div>{notice}</div><button onClick={() => setNotice('')}>×</button></div>}
         {error && <div className="error-banner"><span>!</span><div>{error}</div><button onClick={() => setError('')}>×</button></div>}
@@ -518,7 +525,7 @@ function HomePage(props: {
     <section className="hero-card">
       <div className="hero-top"><div><div className="hero-kicker">SING-BOX CORE / WINDOWS TUN</div><h1>让节点接管，<br /><span>整个系统的流量。</span></h1><p>系统级接管通过 sing-box TUN + Wintun 完成；启动时会请求 UAC，退出前主动清理，并由 Agent 心跳看门狗防止桌面端崩溃后留下隧道。</p></div><div className="hero-orbit"><div className="orbit-ring ring-one"/><div className="orbit-ring ring-two"/><div className="orbit-core">S</div></div></div>
       <div className="connect-panel"><div><div className="muted-label">{connected ? '当前已连接节点' : '当前选择节点'}</div><div className="selected-node">{shownNode ? shownNode.name : (props.coreStatus.nodeName || '尚未选择节点')}</div><div className="node-subline">{shownNode ? `${shownNode.type.toUpperCase()} · ${shownNode.server}:${shownNode.server_port}` : '请先导入或选择一个节点'}</div>{selectedDiffersFromActive && <div className="next-node-hint">下一次连接目标：{props.selectedNode!.name}</div>}{tunConnected && <div className="local-proxy-address">系统 TUN 已启动：{props.tunStatus.mode || 'global'} · {props.tunStatus.interfaceName || 'SSTap Next'} · 节点公网连通性尚未验证</div>}{connected && <div className="local-proxy-address">SOCKS5 / HTTP：127.0.0.1:{props.coreStatus.proxyPort}</div>}</div><div className="connect-actions"><button className={`connect-button ${tunConnected ? 'connected' : 'ready'}`} disabled={tunButtonDisabled} title={tunButtonTitle} onClick={props.toggleTun}>{tunActionLabel} <span>{tunConnected ? '×' : '↗'}</span></button><button className={`button ${connected ? 'button-primary' : 'button-quiet'}`} disabled={props.coreBusy || props.tunBusy || props.speedTestBusy || (!props.selectedNode && !connected) || ['starting', 'stopping'].includes(props.coreStatus.status) || tunConnected} onClick={props.toggleConnection}>{actionLabel}</button><button className="button button-quiet" disabled={!props.selectedNode || props.coreBusy || props.tunBusy || props.speedTestBusy || !props.coreInfo.installed || (connected && props.coreStatus.nodeId !== props.selectedNode.id) || tunConnected} title={tunConnected ? '系统 TUN 已接管流量，无需另行测试本地代理' : undefined} onClick={props.runSpeedTest}>{props.speedTestBusy ? '测速中…' : '测试节点'}</button></div></div>{tunButtonDisabled && !tunConnected && <div className="connect-disabled-reason">{tunBlockedByCleanup ? '检测到上次 TUN 清理异常，已保护性锁定系统接管。请先处理错误状态。' : tunBlockedByMissingCore ? '尚未找到 sing-box 核心，请在软件设置中检查内核目录。' : !props.selectedNode ? '先导入并选择一个节点，系统接管按钮即可启动。' : connected ? '请先断开本地代理，再启动系统级接管。' : '当前操作尚未结束，请稍候再试。'}</div>}
-      <div className="hero-foot"><span className={`status-pulse ${connected ? 'running' : ''}`}/>{connected ? `本机代理已监听 127.0.0.1:${props.coreStatus.proxyPort}；不会自动接管其他程序` : props.coreInfo.installed ? `核心已就绪：${props.coreInfo.version || 'sing-box'}` : '未找到 sing-box.exe；请先运行 scripts\\Fetch-SingBox.ps1'}</div>
+      <div className="hero-foot"><span className={`status-pulse ${connected || tunConnected ? 'running' : ''}`}/>{tunConnected ? `系统 TUN 已接管流量（${props.tunStatus.mode || 'global'} · ${props.tunStatus.interfaceName || 'SSTap Next'}）` : connected ? `本机代理已监听 127.0.0.1:${props.coreStatus.proxyPort}；不会自动接管其他程序` : props.coreInfo.installed ? `核心已就绪：${props.coreInfo.version || 'sing-box'}` : '未找到 sing-box.exe；请先运行 scripts\Fetch-SingBox.ps1'}</div>
       {props.coreStatus.status === 'error' && props.coreStatus.lastError && <div className="core-error-text">{props.coreStatus.lastError}</div>}{props.tunStatus.lastError && <div className="core-error-text">系统 TUN：{props.tunStatus.lastError}</div>}{props.tunStatus.logPath && <div className="helper-text">Agent 日志：{props.tunStatus.logPath}</div>}{!props.coreInfo.installed && <button className="button button-quiet core-recheck-button" disabled={props.coreBusy} onClick={props.recheckCore}>{props.coreBusy ? '正在检查…' : '重新检查 sing-box 核心'}</button>}{(props.coreStatus.logs?.length || 0) > 0 && <details className="core-log-details"><summary>查看核心日志（最近 {Math.min(props.coreStatus.logs?.length || 0, 12)} 行）</summary><pre>{props.coreStatus.logs?.slice(-12).join('\n')}</pre></details>}
     </section>
     <section className="traffic-card">
