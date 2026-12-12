@@ -290,7 +290,20 @@ async function updateSstapRuleLibrary(userDataPath, options = {}) {
       if (options.validateManifest) await options.validateManifest(manifest, stage);
       try { await renameWithRetry(stage, finalDirectory); }
       catch (error) {
-        if (!['EEXIST', 'ENOTEMPTY'].includes(error?.code)) throw error;
+        // Windows may report EPERM (instead of EEXIST/ENOTEMPTY) when the
+        // destination directory already exists. Only enter the replacement
+        // path when stat confirms that exact destination is present as a directory;
+        // a bare EPERM must remain a real failure.
+        let destinationIsDirectory = false;
+        if (error?.code === 'EPERM') {
+          try {
+            destinationIsDirectory = (await fs.stat(finalDirectory)).isDirectory();
+          } catch (statError) {
+            if (statError?.code !== 'ENOENT') throw statError;
+          }
+        }
+        if (!['EEXIST', 'ENOTEMPTY'].includes(error?.code)
+          && !(error?.code === 'EPERM' && destinationIsDirectory)) throw error;
         let existingValid = false;
         try {
           const existing = JSON.parse(await fs.readFile(path.join(finalDirectory, 'manifest.json'), 'utf8'));
