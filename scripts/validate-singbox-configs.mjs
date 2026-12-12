@@ -184,10 +184,6 @@ async function main() {
       passed++;
       console.log('[PASS] Concurrent node-test loopback inbounds and outbound pinning');
     }
-  } finally {
-    await fsp.rm(work, { recursive: true, force: true });
-  }
-
   // Validate the secured loopback telemetry controller in both proxy and TUN
   // configurations against the exact sing-box binary used by the Windows build.
   const telemetryEndpoint = { host: '127.0.0.1', port: 25321, secret: 'a'.repeat(64) };
@@ -207,7 +203,7 @@ async function main() {
     encoding: 'utf8', timeout: 30000, windowsHide: true,
   });
   if (proxyTelemetryCheck.error || proxyTelemetryCheck.status !== 0) {
-    const detail = [proxyTelemetryCheck.error?.message, proxyTelemetryCheck.stderr, proxyTelemetryCheck.stdout].filter(Boolean).join('\\n').trim();
+    const detail = [proxyTelemetryCheck.error?.message, proxyTelemetryCheck.stderr, proxyTelemetryCheck.stdout].filter(Boolean).join('\n').trim();
     failures.push({ caseName: 'Local proxy loopback Clash traffic API', detail: detail || `exit=${proxyTelemetryCheck.status}` });
     console.error('[FAIL] Local proxy loopback Clash traffic API');
     if (detail) console.error(detail);
@@ -230,7 +226,7 @@ async function main() {
     encoding: 'utf8', timeout: 30000, windowsHide: true,
   });
   if (tunTelemetryCheck.error || tunTelemetryCheck.status !== 0) {
-    const detail = [tunTelemetryCheck.error?.message, tunTelemetryCheck.stderr, tunTelemetryCheck.stdout].filter(Boolean).join('\\n').trim();
+    const detail = [tunTelemetryCheck.error?.message, tunTelemetryCheck.stderr, tunTelemetryCheck.stdout].filter(Boolean).join('\n').trim();
     failures.push({ caseName: 'System TUN loopback Clash traffic API', detail: detail || `exit=${tunTelemetryCheck.status}` });
     console.error('[FAIL] System TUN loopback Clash traffic API');
     if (detail) console.error(detail);
@@ -244,6 +240,9 @@ async function main() {
   if (failures.length) {
     console.error(`失败项：${failures.map((item) => item.caseName).join('；')}`);
     process.exitCode = 5;
+  }
+  } finally {
+    await fsp.rm(work, { recursive: true, force: true });
   }
 }
 
