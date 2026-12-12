@@ -327,7 +327,7 @@ internal static class TunSmokeTest
 
             var stopped = await child.StopGracefullyAsync(TimeSpan.FromSeconds(12));
             if (!stopped) Console.Error.WriteLine("[WARN] 非优雅退出，已硬杀。");
-            var removed = await WaitForAdapterRemovalAsync(TimeSpan.FromSeconds(15));
+            var removed = await WaitForAdapterRemovalAsync(TimeSpan.FromSeconds(15), FullDiagnosticIp);
             if (!removed)
             {
                 Console.Error.WriteLine("[FAIL] TUN 接口未移除。");
@@ -564,15 +564,16 @@ internal static class TunSmokeTest
         return FindInterfaceByAddress(TestIp);
     }
 
-    private static async Task<bool> WaitForAdapterRemovalAsync(TimeSpan timeout)
+    private static async Task<bool> WaitForAdapterRemovalAsync(TimeSpan timeout, IPAddress? expectedAddress = null)
     {
+        var targetIp = expectedAddress ?? TestIp;
         var until = DateTime.UtcNow + timeout;
         while (DateTime.UtcNow < until)
         {
-            if (FindInterfaceByAddress(TestIp) is null) return true;
+            if (FindInterfaceByAddress(targetIp) is null) return true;
             await Task.Delay(250);
         }
-        return FindInterfaceByAddress(TestIp) is null;
+        return FindInterfaceByAddress(targetIp) is null;
     }
 
     private static async Task<string> GetDefaultRouteSnapshotAsync()
