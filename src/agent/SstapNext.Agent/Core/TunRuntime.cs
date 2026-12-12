@@ -687,7 +687,8 @@ internal static class TunRuntime
                     || !allowedRemoteUrls.TryGetValue(tag, out var expectedUrl)
                     || GetString(item, "format") != "binary"
                     || !StringComparer.Ordinal.Equals(GetString(item, "url"), expectedUrl)
-                    || GetString(item, "http_client") != "ruleset-download")
+                    || GetString(item, "http_client") != "ruleset-download"
+                    || GetString(item, "update_interval") != "24h")
                     throw new InvalidDataException($"TUN 远程规则集不在白名单内：{tag}");
             }
             else
