@@ -1,0 +1,72 @@
+name: Export SSTap Next source snapshot
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sstapnext-source-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  export-source:
+    name: Export exact PR head source ZIP
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout exact source commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Create source ZIP, SHA-256 and manifest
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          SOURCE_REF: ${{ github.event.pull_request.head.ref || github.ref_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          actual_sha="$(git rev-parse HEAD)"
+          if [[ "$actual_sha" != "$SOURCE_SHA" ]]; then
+            echo "Checked out $actual_sha, expected $SOURCE_SHA" >&2
+            exit 1
+          fi
+          mkdir -p source-artifact
+          archive_name="SSTapNext-$version-source-$SOURCE_SHA.zip"
+          archive_path="source-artifact/$archive_name"
+          git archive --format=zip --output="$archive_path" "$SOURCE_SHA"
+          sha256sum "$archive_path" > "$archive_path.sha256"
+          archive_size="$(stat -c '%s' "$archive_path")"
+          archive_hash="$(sha256sum "$archive_path" | cut -d ' ' -f 1)"
+          cat > source-artifact/SOURCE-MANIFEST.txt <<EOF
+          Repository: xiaobei206/SSTapNext
+          Package version: $version
+          Commit SHA: $SOURCE_SHA
+          Source ref: $SOURCE_REF
+          Pull request: $PR_NUMBER
+          Archive: $archive_name
+          Archive size bytes: $archive_size
+          SHA-256: $archive_hash
+          EOF
+          echo "Source archive: $archive_path"
+          echo "Source archive size: $archive_size bytes"
+          echo "Source SHA-256: $archive_hash"
+
+      - name: Upload source snapshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: SSTapNext-${{ github.event.pull_request.number || github.ref_name }}-source
+          path: source-artifact/*
+          if-no-files-found: error
+          retention-days: 30
