@@ -1,5 +1,8 @@
 'use strict';
 
+const { version: APP_VERSION } = require('../../package.json');
+const SPEED_TEST_USER_AGENT = `SSTapNext-SpeedTest/${APP_VERSION}`;
+
 const net = require('node:net');
 const tls = require('node:tls');
 const http = require('node:http');
@@ -173,8 +176,23 @@ class Socks5HttpsAgent extends https.Agent {
           rejectUnauthorized: true,
           ALPNProtocols: ['http/1.1'],
         });
-        secureSocket.once('secureConnect', () => callback(null, secureSocket));
-        secureSocket.once('error', callback);
+        let settled = false;
+        const onSecureConnect = () => {
+          if (settled) return;
+          settled = true;
+          secureSocket.off('error', onError);
+          callback(null, secureSocket);
+        };
+        const onError = (error) => {
+          if (settled) return;
+          settled = true;
+          secureSocket.off('secureConnect', onSecureConnect);
+          secureSocket.destroy();
+          socket.destroy();
+          callback(error);
+        };
+        secureSocket.once('secureConnect', onSecureConnect);
+        secureSocket.once('error', onError);
       }, callback);
     return undefined;
   }
@@ -204,7 +222,7 @@ function requestHeaders(url, agent, headers, timeoutMs, method = 'GET', signal) 
       method,
       agent,
       headers: {
-        'User-Agent': 'SSTapNext-SpeedTest/0.3.13',
+        'User-Agent': SPEED_TEST_USER_AGENT,
         'Accept-Encoding': 'identity',
         Connection: 'close',
         ...headers,
@@ -291,7 +309,7 @@ function downloadOne(url, start, length, agent, timeoutMs, onBytes, signal, redi
     const client = parsedUrl.protocol === 'https:' ? https : http;
     request = client.request(parsedUrl, {
       method: 'GET', agent, headers: {
-        'User-Agent': 'SSTapNext-SpeedTest/0.3.13',
+        'User-Agent': SPEED_TEST_USER_AGENT,
         'Accept-Encoding': 'identity',
         Connection: 'close',
         ...headers,
@@ -337,16 +355,24 @@ function downloadOne(url, start, length, agent, timeoutMs, onBytes, signal, redi
         received += accepted;
         onBytes(accepted);
         if (received >= length) {
+          // Settle before destroying the intentionally truncated HTTP response so its
+          // resulting ECONNRESET cannot be mistaken for a real mid-stream failure.
+          finish(null, { bytes: received, statusCode: status });
           res.destroy();
           request.destroy();
-          finish(null, { bytes: received, statusCode: status });
         }
       });
       res.once('end', () => {
-        if (received < length) finish(new Error(`测速文件提前结束：需要 ${length} 字节，实际收到 ${received} 字节`));
+        if (!settled && received < length) finish(new Error(`测速文件提前结束：需要 ${length} 字节，实际收到 ${received} 字节`));
+      });
+      res.once('aborted', () => {
+        if (!settled && received < length) finish(new Error('测速连接被远端中断（ECONNRESET）'));
+      });
+      res.once('close', () => {
+        if (!settled && received < length) finish(new Error(`测速连接提前关闭（ECONNRESET）：需要 ${length} 字节，实际收到 ${received} 字节`));
       });
       res.once('error', (error) => {
-        if (!settled && error.code !== 'ECONNRESET') finish(error);
+        if (!settled) finish(error);
       });
     });
     request.setTimeout(timeoutMs, () => request.destroy(new Error(`下载测速超时（${Math.round(timeoutMs / 1000)} 秒）`)));
