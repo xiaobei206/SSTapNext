@@ -242,7 +242,7 @@ internal static class TunRuntime
                 ?? throw new InvalidDataException("TUN 会话描述文件为空。");
             ValidateSession(sessionDirectory, session);
             sessionValidated = true;
-            ValidateRestrictedTunConfig(session);
+            ValidateRestrictedTunConfig(sessionDirectory, session);
 
             // Never adopt, overwrite, or later delete an adapter that was not created by this session.
             var preExistingAdapter = FindAdapter(session.InterfaceName);
@@ -420,9 +420,12 @@ internal static class TunRuntime
             throw new InvalidDataException("TUN 接口名称不符合程序固定值，已阻止运行。");
         if (session.ConfigSha256.Length != 64 || !session.ConfigSha256.All(Uri.IsHexDigit))
             throw new InvalidDataException("TUN 配置 SHA-256 格式无效。");
+        var fullSessionDirectory = Path.GetFullPath(sessionDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         if (!new[] { session.ConfigPath, session.StatusPath, session.HeartbeatPath, session.StopPath, session.LogPath }
-            .All(candidate => IsInside(sessionDirectory, candidate)))
-            throw new InvalidDataException("会话文件路径必须全部位于当前临时会话目录内。");
+            .All(candidate => StringComparer.OrdinalIgnoreCase.Equals(
+                Path.GetDirectoryName(Path.GetFullPath(candidate))?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                fullSessionDirectory)))
+            throw new InvalidDataException("会话文件必须直接位于当前临时会话目录根目录内。");
         foreach (var file in new[] { session.ConfigPath, session.StatusPath, session.HeartbeatPath, session.StopPath, session.LogPath })
             RejectReparsePointIfPresent(file);
         var cacheFileName = Path.GetFileName(session.CachePath);
@@ -450,7 +453,9 @@ internal static class TunRuntime
     {
         if (element.ValueKind == JsonValueKind.Object)
         {
-            var seen = new HashSet<string>(StringComparer.Ordinal);
+            // Go's JSON decoder matches struct tags case-insensitively. Reject
+            // case-variant duplicates before the elevated process sees the file.
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var property in element.EnumerateObject())
             {
                 if (!seen.Add(property.Name))
@@ -466,20 +471,41 @@ internal static class TunRuntime
         }
     }
 
-    private static void ValidateRestrictedTunConfig(SessionDocument session)
+    private static void EnsureAllowedProperties(JsonElement element, string context, params string[] allowed)
+    {
+        if (element.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException($"TUN {context} 必须是 JSON 对象。");
+        var allowedNames = new HashSet<string>(allowed, StringComparer.Ordinal);
+        foreach (var property in element.EnumerateObject())
+        {
+            if (!allowedNames.Contains(property.Name))
+                throw new InvalidDataException($"TUN {context} 不允许字段：{property.Name}");
+        }
+    }
+
+    private static void ValidateRestrictedTunConfig(string sessionDirectory, SessionDocument session)
     {
         using var document = JsonDocument.Parse(File.ReadAllText(session.ConfigPath));
         var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("TUN 根配置必须是 JSON 对象。");
         EnsureNoDuplicateProperties(root, "根配置");
-        // Endpoints remain categorically forbidden in the elevated TUN process.
-        // The statistics API is permitted only in the narrow loopback-only shape
-        // validated below; do not remove or broaden this Agent security boundary.
-        if (root.TryGetProperty("endpoints", out _))
+        EnsureAllowedProperties(root, "根配置", "log", "dns", "inbounds", "outbounds", "route", "experimental", "http_clients");
+
+        // Reject the forbidden key with a case-insensitive diagnostic as a second
+        // guard. The exact root allowlist above also rejects every other unknown block.
+        if (root.EnumerateObject().Any(property => StringComparer.OrdinalIgnoreCase.Equals(property.Name, "endpoints")))
             throw new InvalidDataException("TUN 配置不允许使用根级 endpoints。");
+
+        if (root.TryGetProperty("http_clients", out var httpClients))
+            ValidateRestrictedHttpClients(httpClients, session.Mode);
+        else if (session.Mode == "bypass-cn")
+            throw new InvalidDataException("bypass-cn 模式缺少固定规则集下载客户端。");
 
         if (!root.TryGetProperty("inbounds", out var inbounds) || inbounds.ValueKind != JsonValueKind.Array || inbounds.GetArrayLength() != 1)
             throw new InvalidDataException("TUN 配置只能包含一个受限的 TUN 入站。");
         var inbound = inbounds[0];
+        EnsureAllowedProperties(inbound, "TUN 入站", "type", "tag", "interface_name", "address", "mtu", "auto_route", "strict_route", "dns_mode");
         if (GetString(inbound, "type") != "tun"
             || GetString(inbound, "tag") != "sstap-tun-in"
             || GetString(inbound, "interface_name") != ExpectedInterfaceName
@@ -496,6 +522,8 @@ internal static class TunRuntime
         var hasBlock = false;
         foreach (var outbound in outbounds.EnumerateArray())
         {
+            if (outbound.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("TUN outbound 配置必须是对象。");
             var tag = GetString(outbound, "tag");
             var type = GetString(outbound, "type");
             if (string.IsNullOrWhiteSpace(tag) || !outboundTags.Add(tag))
@@ -517,42 +545,60 @@ internal static class TunRuntime
         if (!hasSelectedProxy || !hasDirect || !hasBlock || outboundTags.Count != 3)
             throw new InvalidDataException("TUN 配置必须且只能包含 selected-proxy、direct、block 三个 outbound。");
 
-        if (!root.TryGetProperty("route", out var route)
-            || GetString(route, "final") != "selected-proxy"
+        if (!root.TryGetProperty("route", out var route) || route.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("TUN route 配置必须是对象。");
+        EnsureAllowedProperties(route, "route", "rules", "rule_set", "auto_detect_interface", "default_domain_resolver", "find_process", "final");
+        if (GetString(route, "final") != "selected-proxy"
             || GetString(route, "default_domain_resolver") != "dns-bootstrap"
             || !GetBoolean(route, "auto_detect_interface"))
             throw new InvalidDataException("TUN route 缺少防止代理回环的物理接口自动检测、固定引导 DNS 或默认代理路由。");
-        var sessionDirectory = Path.GetDirectoryName(Path.GetFullPath(session.ConfigPath))!;
-        var runtimeDirectory = Path.GetDirectoryName(sessionDirectory)!;
+
+        var fullSessionDirectory = Path.GetFullPath(sessionDirectory);
+        var runtimeDirectory = Path.GetDirectoryName(fullSessionDirectory)
+            ?? throw new InvalidDataException("无法定位 TUN runtime 目录。");
         var userDataDirectory = Path.GetDirectoryName(runtimeDirectory)
             ?? throw new InvalidDataException("无法定位应用数据目录。");
         var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
         var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var appDataRoot = IsInside(appData, sessionDirectory) ? appData : localAppData;
+        var appDataRoot = IsInside(appData, fullSessionDirectory) ? appData
+            : IsInside(localAppData, fullSessionDirectory) ? localAppData
+            : throw new InvalidDataException("TUN 会话目录必须位于当前用户的 AppData 内。");
         if (route.TryGetProperty("rule_set", out var ruleSets))
             ValidateRestrictedRuleSets(ruleSets, session.Mode, userDataDirectory, appDataRoot);
+        else if (session.Mode == "bypass-cn")
+            throw new InvalidDataException("bypass-cn 模式缺少受限的远程中国规则集。");
 
-        if (route.TryGetProperty("rules", out var routeRules) && routeRules.ValueKind == JsonValueKind.Array)
+        if (!route.TryGetProperty("rules", out var routeRules) || routeRules.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("TUN route.rules 必须是数组。");
+        foreach (var rule in routeRules.EnumerateArray())
         {
-            foreach (var rule in routeRules.EnumerateArray())
-            {
-                if (rule.TryGetProperty("outbound", out var outbound) && !outboundTags.Contains(outbound.GetString() ?? ""))
-                    throw new InvalidDataException("路由规则引用了不允许的 outbound。");
-            }
+            if (rule.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("TUN 路由规则项必须是对象。");
+            if (rule.TryGetProperty("outbound", out var outbound)
+                && (outbound.ValueKind != JsonValueKind.String || !outboundTags.Contains(outbound.GetString() ?? "")))
+                throw new InvalidDataException("路由规则引用了不允许的 outbound。");
         }
 
-        if (!root.TryGetProperty("dns", out var dns) || GetString(dns, "final") != "dns-remote"
+        if (!root.TryGetProperty("dns", out var dns) || dns.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("TUN DNS 配置必须是对象。");
+        EnsureAllowedProperties(dns, "DNS", "servers", "rules", "final", "strategy", "reverse_mapping");
+        if (GetString(dns, "final") != "dns-remote"
             || !dns.TryGetProperty("servers", out var dnsServers) || dnsServers.ValueKind != JsonValueKind.Array)
             throw new InvalidDataException("TUN DNS 配置缺少固定的远端 DNS fallback。");
         var dnsTags = new HashSet<string>(StringComparer.Ordinal);
         foreach (var server in dnsServers.EnumerateArray())
         {
+            if (server.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("TUN DNS 服务器项必须是对象。");
+            EnsureAllowedProperties(server, "DNS 服务器", "type", "tag", "server", "server_port", "path", "tls", "detour");
             var tag = GetString(server, "tag") ?? string.Empty;
             if (!dnsTags.Add(tag)) throw new InvalidDataException($"TUN DNS 包含重复 server tag：{tag}");
             if (tag is not ("dns-bootstrap" or "dns-remote" or "dns-cn"))
                 throw new InvalidDataException($"TUN DNS 包含不允许的服务器：{tag}");
             if (tag == "dns-cn" && (GetString(server, "type") != "udp" || GetString(server, "server") != "223.5.5.5"))
                 throw new InvalidDataException("TUN 大陆 DNS 配置不符合受限值。");
+            if (server.TryGetProperty("tls", out var tls))
+                EnsureAllowedProperties(tls, "DNS TLS", "enabled", "server_name");
         }
         if (dnsTags.Count != 3 || !dnsTags.Contains("dns-bootstrap") || !dnsTags.Contains("dns-remote") || !dnsTags.Contains("dns-cn"))
             throw new InvalidDataException("TUN DNS 必须且只能包含固定的 bootstrap、remote 与 cn 服务器。");
@@ -564,8 +610,13 @@ internal static class TunRuntime
         if (remoteDns.ValueKind != JsonValueKind.Object || GetString(remoteDns, "type") != "https"
             || GetString(remoteDns, "server") != "1.1.1.1" || GetString(remoteDns, "detour") != "selected-proxy")
             throw new InvalidDataException("TUN 远端 DoH 必须通过所选代理出站，防止 DNS 明文直连泄漏。");
-        if (!root.TryGetProperty("log", out var log) || !StringComparer.OrdinalIgnoreCase.Equals(GetString(log, "output"), session.LogPath))
+
+        if (!root.TryGetProperty("log", out var log) || log.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("sing-box 日志配置必须是对象。");
+        EnsureAllowedProperties(log, "日志", "level", "timestamp", "output");
+        if (!StringComparer.OrdinalIgnoreCase.Equals(GetString(log, "output"), session.LogPath))
             throw new InvalidDataException("sing-box 日志必须写入当前会话目录。");
+
         if (!root.TryGetProperty("experimental", out var experimentalConfig)
             || experimentalConfig.ValueKind != JsonValueKind.Object
             || !experimentalConfig.TryGetProperty("cache_file", out var cache)
@@ -576,11 +627,17 @@ internal static class TunRuntime
         if (experimentalConfig.TryGetProperty("clash_api", out var clashApi))
             ValidateRestrictedClashApi(clashApi);
 
-        foreach (var property in experimentalConfig.EnumerateObject())
-        {
-            if (property.Name is not ("cache_file" or "clash_api"))
-                throw new InvalidDataException($"TUN experimental 配置不允许字段：{property.Name}");
-        }
+        EnsureAllowedProperties(experimentalConfig, "experimental", "cache_file", "clash_api");
+    }
+
+    private static void ValidateRestrictedHttpClients(JsonElement httpClients, string mode)
+    {
+        if (mode != "bypass-cn" || httpClients.ValueKind != JsonValueKind.Array || httpClients.GetArrayLength() != 1)
+            throw new InvalidDataException("TUN http_clients 仅允许在 bypass-cn 模式下配置固定规则集下载客户端。");
+        var client = httpClients[0];
+        EnsureAllowedProperties(client, "http_clients 项", "tag");
+        if (GetString(client, "tag") != "ruleset-download")
+            throw new InvalidDataException("TUN http_clients 只能包含 tag=ruleset-download。");
     }
 
     private static void ValidateRestrictedRuleSets(JsonElement ruleSets, string mode, string userDataDirectory, string appDataRoot)
@@ -597,6 +654,8 @@ internal static class TunRuntime
         var seenTags = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in ruleSets.EnumerateArray())
         {
+            if (item.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("TUN rule_set 项必须是对象。");
             var type = GetString(item, "type");
             var tag = GetString(item, "tag") ?? string.Empty;
             if (string.IsNullOrWhiteSpace(tag) || !seenTags.Add(tag))
@@ -604,6 +663,7 @@ internal static class TunRuntime
 
             if (type == "local")
             {
+                EnsureAllowedProperties(item, "本地规则集", "type", "tag", "format", "path");
                 if (GetString(item, "format") != "source"
                     || !System.Text.RegularExpressions.Regex.IsMatch(tag, "^sstap_[a-f0-9]{16}$", System.Text.RegularExpressions.RegexOptions.CultureInvariant))
                     throw new InvalidDataException($"TUN 本地规则集格式或标签无效：{tag}");
@@ -622,6 +682,7 @@ internal static class TunRuntime
             }
             else if (type == "remote")
             {
+                EnsureAllowedProperties(item, "远程规则集", "type", "tag", "format", "url", "http_client", "update_interval");
                 if (mode != "bypass-cn"
                     || !allowedRemoteUrls.TryGetValue(tag, out var expectedUrl)
                     || GetString(item, "format") != "binary"
@@ -713,10 +774,15 @@ internal static class TunRuntime
     }
 
     private static string? GetString(JsonElement parent, string property)
-        => parent.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        => parent.ValueKind == JsonValueKind.Object
+            && parent.TryGetProperty(property, out var value)
+            && value.ValueKind == JsonValueKind.String
+            ? value.GetString() : null;
 
     private static bool GetBoolean(JsonElement parent, string property)
-        => parent.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.True;
+        => parent.ValueKind == JsonValueKind.Object
+            && parent.TryGetProperty(property, out var value)
+            && value.ValueKind == JsonValueKind.True;
 
     private static bool IsInside(string root, string candidate)
     {
@@ -870,9 +936,28 @@ internal static class TunRuntime
     {
         var payload = new AgentStatus(session.SessionId, status, pid, session.InterfaceName, session.Mode,
             startedAt, DateTimeOffset.UtcNow.ToString("O"), error, session.LogPath);
-        var temp = session.StatusPath + ".tmp";
-        await File.WriteAllTextAsync(temp, JsonSerializer.Serialize(payload, new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true }), new UTF8Encoding(false));
-        File.Move(temp, session.StatusPath, true);
+        var json = JsonSerializer.Serialize(payload, new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true });
+        var temp = $"{session.StatusPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            await File.WriteAllTextAsync(temp, json, new UTF8Encoding(false));
+            for (var attempt = 0; attempt < 6; attempt++)
+            {
+                try
+                {
+                    File.Move(temp, session.StatusPath, true);
+                    return;
+                }
+                catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < 5)
+                {
+                    await Task.Delay(50 * (attempt + 1));
+                }
+            }
+        }
+        finally
+        {
+            try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+        }
     }
 
     private static async Task<string> ReadTailAsync(string path, int maxLines)
