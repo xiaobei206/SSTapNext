@@ -105,6 +105,43 @@ test('publishes local TUN lifecycle overrides instead of stale Agent status', as
   assert.equal(events.at(-1).status, 'cleanup_error');
 });
 
+test('passes pollFinal options through to the TUN traffic monitor', async (t) => {
+  const { root, fake, controller } = await makeController();
+  t.after(async () => { fake.clear(); await fs.rm(root, { recursive: true, force: true }); });
+  const received = [];
+  await controller._stopTrafficMonitor({
+    trafficMonitor: { stop: async (options) => received.push(options) },
+  }, { pollFinal: false });
+  await controller._stopTrafficMonitor({
+    trafficMonitor: { stop: async (options) => received.push(options) },
+  });
+  assert.deepEqual(received, [{ pollFinal: false }, { pollFinal: true }]);
+});
+
+test('publishes Agent terminal error after releasing the TUN session reference', async (t) => {
+  const events = [];
+  const { root, fake, controller } = await makeController({ onEvent: (status) => events.push(status) });
+  t.after(async () => {
+    controller._stopHeartbeat(controller.session);
+    await controller._stopTrafficMonitor(controller.session, { pollFinal: false }).catch(() => {});
+    fake.clear();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  await controller.connect(node, { mode: 'global' });
+  const sessionId = controller.session.sessionId;
+  controller._readAgentStatus = async () => ({
+    sessionId,
+    status: 'error',
+    lastError: 'simulated Agent terminal error',
+  });
+
+  await assert.rejects(controller.disconnect(), /simulated Agent terminal error/);
+  assert.equal(controller.session, null);
+  assert.equal(events.at(-1).status, 'error');
+  assert.equal(events.at(-1).connected, false);
+});
+
 test('starts a TUN Agent session, writes a routed config, and stops cleanly on authenticated stop signal', async (t) => {
   const { root, fake, controller } = await makeController();
   t.after(async () => { fake.clear(); await fs.rm(root, { recursive: true, force: true }); });
