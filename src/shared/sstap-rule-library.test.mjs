@@ -6,7 +6,7 @@ import path from 'node:path';
 import { makeZip } from './zip-test-fixture.mjs';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { getSstapRuleLibrary, updateSstapRuleLibrary, getEnabledSstapRuleSets } = require('./sstap-rule-library.cjs');
+const { extractSstapZip, getSstapRuleLibrary, updateSstapRuleLibrary, getEnabledSstapRuleSets } = require('./sstap-rule-library.cjs');
 
 function makeArchive() {
   const rules = {
@@ -48,4 +48,13 @@ test('failed conversion leaves the previous active rule library untouched', asyn
   await assert.rejects(updateSstapRuleLibrary(root, { sourceCommit: { sha: 'c'.repeat(40) }, archiveBuffer: makeZip({ 'SSTap-Rule-master/LICENSE': 'Apache License 2.0' }) }), /缺少核心规则/);
   const current = await getSstapRuleLibrary(root);
   assert.equal(current.revision, oldSha);
+});
+
+test('rejects case-colliding ZIP rule paths on Windows', () => {
+  const archive = makeZip({
+    'SSTap-Rule-master/rules/BypassCNandLan.rules': '#BypassCNandLan,CN直连,1,1,1,0,0,0\\n1.0.1.0/24',
+    'SSTap-Rule-master/rules/bypasscnandlan.rules': '#CaseCollision,CN直连,1,1,1,0,0,0\\n2.0.0.0/8',
+    'SSTap-Rule-master/LICENSE': 'Apache License 2.0',
+  });
+  assert.throws(() => extractSstapZip(archive), /Windows 大小写冲突/);
 });
