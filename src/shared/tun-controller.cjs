@@ -10,6 +10,17 @@ const { getEnabledSstapRuleSets } = require('./sstap-rule-library.cjs');
 
 function delay(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
+async function writeFileAtomic(targetPath, content, options = {}) {
+  const tempPath = `${targetPath}.${crypto.randomUUID()}.tmp`;
+  await fs.writeFile(tempPath, content, { encoding: 'utf8', ...options, flag: 'wx' });
+  try {
+    await fs.rename(tempPath, targetPath);
+  } catch (error) {
+    await fs.rm(tempPath, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
 function relatedAdaptersOf(inspection) {
   if (Array.isArray(inspection)) return inspection;
   if (Array.isArray(inspection?.relatedAdapters)) return inspection.relatedAdapters;
@@ -205,20 +216,25 @@ class TunController {
   }
 
   async _readAgentStatus(session) {
-    try {
-      const data = JSON.parse(await fs.readFile(session.statusPath, 'utf8'));
-      if (data.sessionId !== session.sessionId) throw new Error('Agent 状态文件 Session ID 不匹配');
-      session.agentStatus = data;
-      this._publish(this.getStatus());
-      return data;
-    } catch (error) {
-      if (error && error.code === 'ENOENT') return null;
-      throw error;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const data = JSON.parse(await fs.readFile(session.statusPath, 'utf8'));
+        if (data.sessionId !== session.sessionId) throw new Error('Agent 状态文件 Session ID 不匹配');
+        session.agentStatus = data;
+        this._publish(this.getStatus());
+        return data;
+      } catch (error) {
+        if (error?.code === 'ENOENT') return null;
+        const transient = ['EBUSY', 'EPERM', 'EACCES'].includes(error?.code) || error instanceof SyntaxError;
+        if (transient && attempt < 2) { await delay(80 * (attempt + 1)); continue; }
+        throw error;
+      }
     }
+    return null;
   }
 
   async _writeHeartbeat(session) {
-    await fs.writeFile(session.heartbeatPath, `${new Date().toISOString()}\n`, { encoding: 'utf8' });
+    await writeFileAtomic(session.heartbeatPath, `${new Date().toISOString()}\n`);
   }
 
   _startHeartbeat(session) {
@@ -376,7 +392,13 @@ class TunController {
     if (status?.status !== 'running' || status.interfaceName !== 'SSTap Next'
       || !Number.isSafeInteger(Number(status.corePid)) || Number(status.corePid) <= 0) return null;
 
-    const inspection = await this.inspectAdapter('{00000000-0000-0000-0000-000000000000}', Number(status.corePid));
+    let inspection;
+    try {
+      inspection = await this.inspectAdapter('{00000000-0000-0000-0000-000000000000}', Number(status.corePid));
+    } catch (error) {
+      console.warn('[TUN-RECOVERY] 孤儿会话只读核验未确认死亡状态，将回退至 stop.signal 流程：' + String(error?.message || error));
+      return null;
+    }
     const sources = Array.isArray(inspection?.verificationSources) ? inspection.verificationSources : [];
     const relatedAdapters = relatedAdaptersOf(inspection);
     if (inspection?.found !== false || inspection?.absent !== true
@@ -385,7 +407,7 @@ class TunController {
       || inspection?.agentProcessCheckComplete !== true || inspection?.activeAgentProcessCount !== 0
       || inspection?.otherAgentProcessCheckComplete !== true || inspection?.otherAgentProcessCount !== 0
       || inspection?.expectedTunAddress !== '172.19.0.1' || inspection?.operationallyActive !== false
-      || relatedAdapters.length === 0 || !allRelatedAdaptersInactive(inspection)
+      || !allRelatedAdaptersInactive(inspection)
       || !sources.includes('PowerShell Get-NetAdapter -IncludeHidden')
       || !sources.includes('.NET NetworkInterface.GetAllNetworkInterfaces')) {
       console.warn('[TUN-RECOVERY] 运行中孤儿会话未通过双重只读核验，保持启动锁：' + JSON.stringify({
@@ -474,14 +496,18 @@ class TunController {
         }
 
         if (!terminal.has(status.status)) {
-          await fs.writeFile(path.join(directory, 'stop.signal'), `${expectedId}\n`, 'utf8');
+          await writeFileAtomic(path.join(directory, 'stop.signal'), `${expectedId}\n`);
           // Agent shutdown can take 18s for the core plus 18s for adapter removal.
           // Keep a margin; reaching the deadline never releases the lock by itself.
           const deadline = Date.now() + 45000;
           while (Date.now() < deadline) {
             await delay(400);
             try { status = JSON.parse(await fs.readFile(statusPath, 'utf8')); }
-            catch (error) { if (error?.code === 'ENOENT') break; throw error; }
+            catch (error) {
+              if (error?.code === 'ENOENT') break;
+              if (['EBUSY', 'EPERM', 'EACCES'].includes(error?.code) || error instanceof SyntaxError) continue;
+              throw error;
+            }
             if (status.sessionId !== expectedId) throw new Error(`遗留 TUN 状态 Session ID 不匹配：${directory}`);
             if (terminal.has(status.status) || status.status === 'cleanup_error') break;
           }
@@ -606,6 +632,7 @@ class TunController {
     this.session = session;
     this._publish({ ...session.agentStatus, nodeId: node.id, nodeName: node.name, mode: session.mode, interfaceName: 'SSTap Next', logPath: session.logPath });
 
+    let agentLaunchAttempted = false;
     try {
       await fs.mkdir(path.dirname(session.cachePath), { recursive: true });
       const importedRuleSets = await getEnabledSstapRuleSets(this.getUserDataPath(), settings.enabledRuleIds || [], session.mode);
@@ -632,6 +659,9 @@ class TunController {
 
       this._publish({ ...session.agentStatus, status: 'awaiting_uac', nodeId: node.id, nodeName: node.name, mode: session.mode, interfaceName: 'SSTap Next', logPath: session.logPath });
       this._startHeartbeat(session);
+      // From this point the elevated launcher may outlive a timed-out desktop wait.
+      // Treat the session as potentially active until the Agent reports a terminal state.
+      agentLaunchAttempted = true;
       await captureProcess(this.powershellPath, [
         '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
         '-File', launcherPath, '-AgentPath', agentPath, '-SessionPath', directory,
@@ -655,22 +685,34 @@ class TunController {
     } catch (error) {
       this._stopHeartbeat(session);
       await this._stopTrafficMonitor(session).catch(() => {});
-      try { await fs.writeFile(session.stopPath, `${sessionId}\n`, 'utf8'); } catch { /* Agent may not have started. */ }
-      const cleanupDeadline = Date.now() + 12000;
+      if (agentLaunchAttempted) {
+        try { await writeFileAtomic(session.stopPath, `${sessionId}\n`); } catch { /* Agent may not have started. */ }
+      }
+      // A stop request is only a request, not proof that the privileged Agent has exited.
+      // Retain the session lock unless the Agent confirms a terminal state.
+      const cleanupDeadline = Date.now() + (agentLaunchAttempted ? 45000 : 0);
       let finalStatus = null;
-      while (Date.now() < cleanupDeadline) {
+      while (agentLaunchAttempted && Date.now() < cleanupDeadline) {
         finalStatus = await this._readAgentStatus(session).catch(() => null);
-        if (!finalStatus || ['stopped', 'stopped_with_warning', 'error', 'cleanup_error'].includes(finalStatus.status)) break;
+        if (finalStatus && ['stopped', 'stopped_with_warning', 'error', 'cleanup_error'].includes(finalStatus.status)) break;
         await delay(350);
       }
       if (finalStatus?.status === 'cleanup_error') {
         this._publish({ ...finalStatus, nodeId: node.id, nodeName: node.name, mode: session.mode, logPath: session.logPath });
         throw new Error(`${error.message || error}；Agent 报告清理异常，请不要继续连接。日志：${session.logPath}`);
       }
-      if (finalStatus?.status !== 'running' && finalStatus?.status !== 'stopping') {
+      const confirmedInactive = !agentLaunchAttempted
+        || (finalStatus && ['stopped', 'stopped_with_warning', 'error'].includes(finalStatus.status));
+      if (confirmedInactive) {
         this.session = null;
         await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
         this._publish({ status: 'error', connected: false, nodeId: node.id, nodeName: node.name, lastError: String(error.message || error) });
+      } else {
+        this._publish({
+          status: 'cleanup_error', connected: false, nodeId: node.id, nodeName: node.name,
+          mode: session.mode, logPath: session.logPath,
+          lastError: `${error.message || error}；管理员 Agent 未确认退出，已保留会话目录并锁定再次连接。`,
+        });
       }
       throw error;
     }
@@ -685,8 +727,8 @@ class TunController {
       this._publish({ ...this.getStatus(), status: 'stopping', connected: false });
       this._stopHeartbeat(session);
       await this._stopTrafficMonitor(session).catch(() => {});
-      await fs.writeFile(session.stopPath, `${session.sessionId}\n`, 'utf8');
-      const deadline = Date.now() + 30000;
+      await writeFileAtomic(session.stopPath, `${session.sessionId}\n`);
+      const deadline = Date.now() + 45000;
       while (Date.now() < deadline) {
         await delay(500);
         const status = await this._readAgentStatus(session);
