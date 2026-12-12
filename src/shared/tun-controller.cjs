@@ -50,7 +50,9 @@ function captureProcess(executable, args, options = {}) {
       if (settled) return;
       settled = true;
       try { child.kill(); } catch { /* process may already be closed */ }
-      reject(new Error(`管理员 Agent 启动脚本超时（${timeoutMs} ms）`));
+      const error = new Error(`管理员 Agent 启动脚本超时（${timeoutMs} ms）`);
+      error.code = 'SSTAP_LAUNCH_TIMEOUT';
+      reject(error);
     }, timeoutMs);
     child.stdout?.on('data', (chunk) => { stdout = (stdout + chunk.toString('utf8')).slice(-64 * 1024); });
     child.stderr?.on('data', (chunk) => { stderr = (stderr + chunk.toString('utf8')).slice(-64 * 1024); });
@@ -659,13 +661,19 @@ class TunController {
 
       this._publish({ ...session.agentStatus, status: 'awaiting_uac', nodeId: node.id, nodeName: node.name, mode: session.mode, interfaceName: 'SSTap Next', logPath: session.logPath });
       this._startHeartbeat(session);
-      // From this point the elevated launcher may outlive a timed-out desktop wait.
-      // Treat the session as potentially active until the Agent reports a terminal state.
-      agentLaunchAttempted = true;
-      await captureProcess(this.powershellPath, [
-        '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-        '-File', launcherPath, '-AgentPath', agentPath, '-SessionPath', directory,
-      ], { spawnImpl: this.spawnImpl, timeoutMs: 120000 });
+      // A normal nonzero launcher exit (including UAC cancellation) means the
+      // elevated Agent never started. A launcher timeout is ambiguous: the Agent may
+      // already be running, so preserve the session lock and request a safe stop.
+      try {
+        await captureProcess(this.powershellPath, [
+          '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+          '-File', launcherPath, '-AgentPath', agentPath, '-SessionPath', directory,
+        ], { spawnImpl: this.spawnImpl, timeoutMs: 120000 });
+        agentLaunchAttempted = true;
+      } catch (launchError) {
+        if (launchError?.code === 'SSTAP_LAUNCH_TIMEOUT') agentLaunchAttempted = true;
+        throw launchError;
+      }
 
       const deadline = Date.now() + 45000;
       while (Date.now() < deadline) {
