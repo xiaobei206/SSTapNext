@@ -70,6 +70,7 @@ async function makeController(options = {}) {
     getUserDataPath: () => root,
     spawnImpl: fake.spawnImpl,
     powershellPath: 'powershell.exe',
+    ...(options.onEvent ? { onEvent: options.onEvent } : {}),
     ...(options.inspectAdapter ? { inspectAdapter: options.inspectAdapter } : {}),
   });
   await fs.writeFile(path.join(root, 'SstapNext.Agent.exe'), 'test');
@@ -77,6 +78,31 @@ async function makeController(options = {}) {
   await fs.writeFile(path.join(root, 'Start-Tun-Agent.ps1'), 'test');
   return { root, fake, controller };
 }
+
+test('publishes local TUN lifecycle overrides instead of stale Agent status', async (t) => {
+  const events = [];
+  const { root, fake, controller } = await makeController({ onEvent: (status) => events.push(status) });
+  t.after(async () => {
+    controller._stopHeartbeat(controller.session);
+    fake.clear();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  await controller.connect(node, { mode: 'global' });
+  assert.ok(events.some((status) => status.status === 'awaiting_uac'), 'awaiting_uac must be visible before Agent status polling');
+  assert.equal(controller.getStatus().status, 'running');
+
+  controller._updateSessionStatus(controller.session, {
+    status: 'cleanup_error',
+    connected: false,
+    lastError: '管理员 Agent 未确认退出',
+  });
+  const current = controller.getStatus();
+  assert.equal(current.status, 'cleanup_error');
+  assert.equal(current.connected, false);
+  assert.match(current.lastError, /未确认退出/);
+  assert.equal(events.at(-1).status, 'cleanup_error');
+});
 
 test('starts a TUN Agent session, writes a routed config, and stops cleanly on authenticated stop signal', async (t) => {
   const { root, fake, controller } = await makeController();
