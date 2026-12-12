@@ -30,6 +30,23 @@ test('parses Hysteria2 and Salamander obfuscation', () => {
   assert.equal(result.nodes[0].obfs.type, 'salamander');
 });
 
+test('preserves colon-separated Hysteria2 and Trojan credentials', () => {
+  const hy = parseShareText('hy2://user:secret@hy.example.com:443#HY2Colon');
+  assert.equal(hy.errors.length, 0);
+  assert.equal(hy.nodes[0].password, 'user:secret');
+
+  const trojan = parseShareText('trojan://user:secret@tr.example.com:443?sni=tr.example.com#TRColon');
+  assert.equal(trojan.errors.length, 0);
+  assert.equal(trojan.nodes[0].password, 'user:secret');
+});
+
+test('rejects legacy Shadowsocks links that contain an unsupported plugin parameter', () => {
+  const legacy = b64('aes-128-gcm:secret@ss.example.com:8388');
+  const result = parseShareText(\`ss://\${legacy}?plugin=obfs-local%3Bobfs%3Dhttp#LegacyPlugin\`);
+  assert.equal(result.nodes.length, 0);
+  assert.match(result.errors[0].message, /不支持带 SIP002 plugin 参数/);
+});
+
 test('parses SIP002 Shadowsocks base64 credentials', () => {
   const auth = b64('aes-128-gcm:secret');
   const result = parseShareText(`ss://${auth}@ss.example.com:8388#SS`);
