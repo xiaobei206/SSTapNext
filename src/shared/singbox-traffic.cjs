@@ -142,6 +142,7 @@ class TrafficMonitor {
         );
         if (!response || !response.ok) throw new Error('Clash API HTTP ' + Number(response?.status || 0));
         const snapshot = parseConnectionsSnapshot(await response.json());
+        if (this.stopped) return null;
         if (!snapshot) throw new Error('Clash API 流量快照格式无效');
         const now = this.now();
         let deltaUploadBytes = 0;
