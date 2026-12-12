@@ -42,7 +42,7 @@ test('preserves colon-separated Hysteria2 and Trojan credentials', () => {
 
 test('rejects legacy Shadowsocks links that contain an unsupported plugin parameter', () => {
   const legacy = b64('aes-128-gcm:secret@ss.example.com:8388');
-  const result = parseShareText(\`ss://\${legacy}?plugin=obfs-local%3Bobfs%3Dhttp#LegacyPlugin\`);
+  const result = parseShareText(`ss://${legacy}?plugin=obfs-local%3Bobfs%3Dhttp#LegacyPlugin`);
   assert.equal(result.nodes.length, 0);
   assert.match(result.errors[0].message, /不支持带 SIP002 plugin 参数/);
 });
