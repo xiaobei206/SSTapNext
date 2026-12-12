@@ -10,11 +10,23 @@ const { getEnabledSstapRuleSets } = require('./sstap-rule-library.cjs');
 
 function delay(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
+async function renameWithRetry(source, target) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      await fs.rename(source, target);
+      return;
+    } catch (error) {
+      if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code) || attempt === 4) throw error;
+      await delay(50 * (attempt + 1));
+    }
+  }
+}
+
 async function writeFileAtomic(targetPath, content, options = {}) {
   const tempPath = `${targetPath}.${crypto.randomUUID()}.tmp`;
   await fs.writeFile(tempPath, content, { encoding: 'utf8', ...options, flag: 'wx' });
   try {
-    await fs.rename(tempPath, targetPath);
+    await renameWithRetry(tempPath, targetPath);
   } catch (error) {
     await fs.rm(tempPath, { force: true }).catch(() => {});
     throw error;
@@ -191,6 +203,28 @@ class TunController {
     try { this.onEvent(this.getStatus()); } catch { /* UI listeners must not stop network cleanup. */ }
   }
 
+  _updateSessionStatus(session, patch) {
+    if (!session) return this.getStatus();
+    session.agentStatus = {
+      ...session.agentStatus,
+      ...patch,
+      updatedAt: patch.updatedAt || new Date().toISOString(),
+    };
+    const status = this.session === session
+      ? this.getStatus()
+      : {
+        ...this.lastStatus,
+        ...session.agentStatus,
+        nodeId: session.node.id,
+        nodeName: session.node.name,
+        mode: session.mode,
+        interfaceName: session.interfaceName || 'SSTap Next',
+        logPath: session.logPath,
+      };
+    this._publish(status);
+    return status;
+  }
+
   getStatus() {
     if (!this.session) return structuredClone(this.lastStatus);
     return {
@@ -244,7 +278,7 @@ class TunController {
     session.heartbeatTimer = setInterval(() => {
       this._writeHeartbeat(session).catch((error) => {
         session.heartbeatError = String(error.message || error);
-        this._publish({ ...this.getStatus(), lastError: `桌面端心跳写入失败：${session.heartbeatError}` });
+        this._updateSessionStatus(session, { lastError: `桌面端心跳写入失败：${session.heartbeatError}` });
       });
     }, 3000);
     session.heartbeatTimer.unref?.();
@@ -484,9 +518,7 @@ class TunController {
                 + verifiedOrphan.corePid + ' 已退出，所有 SSTap Next sing-tun 接口均不存在或非活动且没有 IP 地址。'
                 + '已归档旧 running 状态并解除孤儿会话锁；保留原始状态与日志，不删除网卡、驱动、路由或 DNS。',
             };
-            const temporaryStatusPath = statusPath + '.recovering';
-            await fs.writeFile(temporaryStatusPath, JSON.stringify(status, null, 2), 'utf8');
-            await fs.rename(temporaryStatusPath, statusPath);
+            await writeFileAtomic(statusPath, JSON.stringify(status, null, 2));
             await fs.writeFile(path.join(directory, '.verified-orphaned-running-recovered-0.3.18'), JSON.stringify({
               recoveredAt,
               source: verifiedOrphan.verificationSources,
@@ -544,9 +576,7 @@ class TunController {
               ...status, status: 'stopped_with_warning', corePid: null, updatedAt: recoveredAt,
               lastError: releaseSummary + ' 已解除旧清理锁；保留原始状态与日志，不删除网卡、驱动、路由或 DNS。',
             };
-            const temporaryStatusPath = statusPath + '.recovering';
-            await fs.writeFile(temporaryStatusPath, JSON.stringify(recoveredStatus, null, 2), 'utf8');
-            await fs.rename(temporaryStatusPath, statusPath);
+            await writeFileAtomic(statusPath, JSON.stringify(recoveredStatus, null, 2));
             status = recoveredStatus;
 
             const recoveryMarkerName = verifiedInactiveAdapter.adapterAbsent
@@ -659,7 +689,7 @@ class TunController {
       await this._writeHeartbeat(session);
       await fs.writeFile(session.statusPath, JSON.stringify(session.agentStatus), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
 
-      this._publish({ ...session.agentStatus, status: 'awaiting_uac', nodeId: node.id, nodeName: node.name, mode: session.mode, interfaceName: 'SSTap Next', logPath: session.logPath });
+      this._updateSessionStatus(session, { status: 'awaiting_uac', lastError: null });
       this._startHeartbeat(session);
       // A normal nonzero launcher exit (including UAC cancellation) means the
       // elevated Agent never started. A launcher timeout is ambiguous: the Agent may
@@ -716,9 +746,9 @@ class TunController {
         await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
         this._publish({ status: 'error', connected: false, nodeId: node.id, nodeName: node.name, lastError: String(error.message || error) });
       } else {
-        this._publish({
-          status: 'cleanup_error', connected: false, nodeId: node.id, nodeName: node.name,
-          mode: session.mode, logPath: session.logPath,
+        this._updateSessionStatus(session, {
+          status: 'cleanup_error',
+          connected: false,
           lastError: `${error.message || error}；管理员 Agent 未确认退出，已保留会话目录并锁定再次连接。`,
         });
       }
@@ -732,7 +762,7 @@ class TunController {
     if (!this.session) return this.getStatus();
     const session = this.session;
     this.stopPromise = (async () => {
-      this._publish({ ...this.getStatus(), status: 'stopping', connected: false });
+      this._updateSessionStatus(session, { status: 'stopping', connected: false });
       this._stopHeartbeat(session);
       await this._stopTrafficMonitor(session).catch(() => {});
       await writeFileAtomic(session.stopPath, `${session.sessionId}\n`);
@@ -752,7 +782,7 @@ class TunController {
           return result;
         }
         if (status?.status === 'cleanup_error') {
-          this._publish({ ...status, connected: false, nodeId: session.node.id, nodeName: session.node.name, mode: session.mode, logPath: session.logPath });
+          this._updateSessionStatus(session, { ...status, connected: false });
           throw new Error(`${status.lastError || 'TUN 清理失败'}；请不要再次启动系统代理。`);
         }
         if (status?.status === 'error') {
@@ -761,7 +791,9 @@ class TunController {
           throw new Error(status.lastError || 'Agent 报告 TUN 退出异常，请检查日志。');
         }
       }
-      throw new Error(`等待 TUN 清理超时。不要继续连接；请检查接口“${session.interfaceName || 'SSTap Next'}”是否仍存在。日志：${session.logPath}`);
+      const timeoutMessage = `等待 TUN 清理超时（45 秒）。不要继续连接；请检查接口“${session.interfaceName || 'SSTap Next'}”是否仍存在。日志：${session.logPath}`;
+      this._updateSessionStatus(session, { status: 'cleanup_error', connected: false, lastError: timeoutMessage });
+      throw new Error(timeoutMessage);
     })().finally(() => { this.stopPromise = null; });
     return this.stopPromise;
   }
