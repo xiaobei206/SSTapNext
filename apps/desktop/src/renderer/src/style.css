@@ -91,7 +91,7 @@
 .node-test-value small{font-size:14px;color:#738ba9}
 .node-test-value b{font-size:14px;color:#b7cbe4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .node-test-time b{font-size:14px;color:#91a4be}
-.batch-node-row .node-source{font-size:14px;display:none}
+.batch-node-row .node-source{font-size:14px;color:#7e91aa;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-left:0}
 .batch-node-row .icon-button{justify-self:center}
 @media(max-width:1120px){.batch-actions{margin-left:0}.batch-node-list{padding-bottom:4px}}
 
@@ -127,3 +127,10 @@ small{font-size:14px}
   .traffic-total-grid{grid-template-columns:1fr 1fr}
   .traffic-card{padding:15px}
 }
+
+
+/* 0.3.19 audit: accurately reflect live connection state. */
+.core-status.connected{color:#b7ecd5}
+.core-status.connected i{background:#4cd19d;box-shadow:0 0 9px #4cd19d70}
+.core-status.error{color:#ffb4b9}
+.core-status.error i{background:#ef6b73;box-shadow:0 0 9px #ef6b7370}
