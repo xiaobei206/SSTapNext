@@ -70,6 +70,7 @@ async function makeController(options = {}) {
     getUserDataPath: () => root,
     spawnImpl: fake.spawnImpl,
     powershellPath: 'powershell.exe',
+    ...(options.onEvent ? { onEvent: options.onEvent } : {}),
     ...(options.inspectAdapter ? { inspectAdapter: options.inspectAdapter } : {}),
   });
   await fs.writeFile(path.join(root, 'SstapNext.Agent.exe'), 'test');
@@ -77,6 +78,69 @@ async function makeController(options = {}) {
   await fs.writeFile(path.join(root, 'Start-Tun-Agent.ps1'), 'test');
   return { root, fake, controller };
 }
+
+test('publishes local TUN lifecycle overrides instead of stale Agent status', async (t) => {
+  const events = [];
+  const { root, fake, controller } = await makeController({ onEvent: (status) => events.push(status) });
+  t.after(async () => {
+    controller._stopHeartbeat(controller.session);
+    await controller._stopTrafficMonitor(controller.session, { pollFinal: false }).catch(() => {});
+    fake.clear();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  await controller.connect(node, { mode: 'global' });
+  assert.ok(events.some((status) => status.status === 'awaiting_uac'), 'awaiting_uac must be visible before Agent status polling');
+  assert.equal(controller.getStatus().status, 'running');
+
+  controller._updateSessionStatus(controller.session, {
+    status: 'cleanup_error',
+    connected: false,
+    lastError: '管理员 Agent 未确认退出',
+  });
+  const current = controller.getStatus();
+  assert.equal(current.status, 'cleanup_error');
+  assert.equal(current.connected, false);
+  assert.match(current.lastError, /未确认退出/);
+  assert.equal(events.at(-1).status, 'cleanup_error');
+});
+
+test('passes pollFinal options through to the TUN traffic monitor', async (t) => {
+  const { root, fake, controller } = await makeController();
+  t.after(async () => { fake.clear(); await fs.rm(root, { recursive: true, force: true }); });
+  const received = [];
+  await controller._stopTrafficMonitor({
+    trafficMonitor: { stop: async (options) => received.push(options) },
+  }, { pollFinal: false });
+  await controller._stopTrafficMonitor({
+    trafficMonitor: { stop: async (options) => received.push(options) },
+  });
+  assert.deepEqual(received, [{ pollFinal: false }, { pollFinal: true }]);
+});
+
+test('publishes Agent terminal error after releasing the TUN session reference', async (t) => {
+  const events = [];
+  const { root, fake, controller } = await makeController({ onEvent: (status) => events.push(status) });
+  t.after(async () => {
+    controller._stopHeartbeat(controller.session);
+    await controller._stopTrafficMonitor(controller.session, { pollFinal: false }).catch(() => {});
+    fake.clear();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  await controller.connect(node, { mode: 'global' });
+  const sessionId = controller.session.sessionId;
+  controller._readAgentStatus = async () => ({
+    sessionId,
+    status: 'error',
+    lastError: 'simulated Agent terminal error',
+  });
+
+  await assert.rejects(controller.disconnect(), /simulated Agent terminal error/);
+  assert.equal(controller.session, null);
+  assert.equal(events.at(-1).status, 'error');
+  assert.equal(events.at(-1).connected, false);
+});
 
 test('starts a TUN Agent session, writes a routed config, and stops cleanly on authenticated stop signal', async (t) => {
   const { root, fake, controller } = await makeController();
@@ -494,4 +558,75 @@ test('isolates DNS cache databases for IPv4-only, IPv4-first dual-stack and IPv6
     assert.equal(path.basename(session.cachePath), cacheName);
     await controller.disconnect();
   }
+});
+
+
+test('recovers a verified dead-core running orphan when no related adapters remain', async (t) => {
+  const { root, fake, controller } = await makeController({
+    inspectAdapter: async () => ({
+      found: false, absent: true, inspectionComplete: true, matchCount: 0,
+      relatedAdapters: [],
+      processCheckComplete: true, singBoxProcessRunning: false,
+      expectedTunAddress: '172.19.0.1', operationallyActive: false,
+      agentProcessCheckComplete: true, activeAgentProcessCount: 0,
+      otherAgentProcessCheckComplete: true, otherAgentProcessCount: 0,
+      verificationSources: [
+        'PowerShell Get-NetAdapter -IncludeHidden',
+        '.NET NetworkInterface.GetAllNetworkInterfaces',
+      ],
+    }),
+  });
+  t.after(async () => { fake.clear(); await fs.rm(root, { recursive: true, force: true }); });
+
+  const staleId = '1'.repeat(32);
+  const staleDirectory = path.join(root, 'runtime', `tun-${staleId}`);
+  await fs.mkdir(staleDirectory, { recursive: true });
+  await fs.writeFile(path.join(staleDirectory, 'session.json'), JSON.stringify({
+    sessionId: staleId, interfaceName: 'SSTap Next', mode: 'global',
+  }));
+  await fs.writeFile(path.join(staleDirectory, 'status.json'), JSON.stringify({
+    sessionId: staleId, status: 'running', corePid: 4968,
+    interfaceName: 'SSTap Next', mode: 'global',
+  }));
+
+  const started = await controller.connect(node, { mode: 'global' });
+  assert.equal(started.status, 'running');
+  const recovered = JSON.parse(await fs.readFile(path.join(staleDirectory, 'status.json'), 'utf8'));
+  assert.equal(recovered.status, 'stopped_with_warning');
+  await controller.disconnect();
+});
+
+test('falls back to stop.signal when orphan inspection throws because the old Agent may still be alive', async (t) => {
+  const { root, fake, controller } = await makeController({
+    inspectAdapter: async () => { throw new Error('old Agent/core still active or inspection unavailable'); },
+  });
+  t.after(async () => { fake.clear(); await fs.rm(root, { recursive: true, force: true }); });
+
+  const staleId = '2'.repeat(32);
+  const staleDirectory = path.join(root, 'runtime', `tun-${staleId}`);
+  await fs.mkdir(staleDirectory, { recursive: true });
+  await fs.writeFile(path.join(staleDirectory, 'session.json'), JSON.stringify({
+    sessionId: staleId, interfaceName: 'SSTap Next', mode: 'global',
+  }));
+  await fs.writeFile(path.join(staleDirectory, 'status.json'), JSON.stringify({
+    sessionId: staleId, status: 'running', corePid: 4968,
+    interfaceName: 'SSTap Next', mode: 'global',
+  }));
+
+  const watcher = setInterval(async () => {
+    try {
+      const token = (await fs.readFile(path.join(staleDirectory, 'stop.signal'), 'utf8')).trim();
+      if (token === staleId) {
+        clearInterval(watcher);
+        await fs.writeFile(path.join(staleDirectory, 'status.json'), JSON.stringify({
+          sessionId: staleId, status: 'stopped', corePid: null, interfaceName: 'SSTap Next',
+        }));
+      }
+    } catch { /* Wait until the controller writes stop.signal. */ }
+  }, 10);
+  t.after(() => clearInterval(watcher));
+
+  const started = await controller.connect(node, { mode: 'global' });
+  assert.equal(started.status, 'running');
+  await controller.disconnect();
 });

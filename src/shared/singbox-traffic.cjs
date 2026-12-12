@@ -91,6 +91,8 @@ class TrafficMonitor {
     this.inFlight = null;
     this.stopped = false;
     this.finalEmitted = false;
+    this.stopPromise = null;
+    this.activeController = null;
   }
 
   _makeSample(status, extra = {}) {
@@ -130,6 +132,7 @@ class TrafficMonitor {
     if (this.inFlight) return this.inFlight;
     this.inFlight = (async () => {
       const controller = new AbortController();
+      this.activeController = controller;
       const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
       timeout.unref?.();
       try {
@@ -139,6 +142,7 @@ class TrafficMonitor {
         );
         if (!response || !response.ok) throw new Error('Clash API HTTP ' + Number(response?.status || 0));
         const snapshot = parseConnectionsSnapshot(await response.json());
+        if (this.stopped) return null;
         if (!snapshot) throw new Error('Clash API 流量快照格式无效');
         const now = this.now();
         let deltaUploadBytes = 0;
@@ -169,6 +173,7 @@ class TrafficMonitor {
         await this._emit(sample);
         return sample;
       } catch (error) {
+        if (this.stopped) return null;
         this.lastStatus = 'unavailable';
         const sample = this._makeSample('unavailable', {
           deltaUploadBytes: 0,
@@ -180,28 +185,39 @@ class TrafficMonitor {
         return sample;
       } finally {
         clearTimeout(timeout);
+        if (this.activeController === controller) this.activeController = null;
       }
     })().finally(() => { this.inFlight = null; });
     return this.inFlight;
   }
 
-  async stop(options = {}) {
-    if (this.finalEmitted) return this._makeSample('stopped', { final: true });
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
-    if (options.pollFinal !== false && !this.stopped) await this.pollNow();
-    this.stopped = true;
-    if (this.inFlight) await this.inFlight;
-    this.uploadRates = [];
-    this.downloadRates = [];
-    const sample = this._makeSample(this.lastStatus === 'unavailable' ? 'unavailable' : 'stopped', {
-      deltaUploadBytes: 0,
-      deltaDownloadBytes: 0,
-      final: true,
-    });
-    this.finalEmitted = true;
-    await this._emit(sample);
-    return sample;
+  stop(options = {}) {
+    if (this.stopPromise) return this.stopPromise;
+    if (this.finalEmitted) return Promise.resolve(this._makeSample('stopped', { final: true }));
+    this.stopPromise = (async () => {
+      if (this.timer) clearInterval(this.timer);
+      this.timer = null;
+      if (options.pollFinal !== false && !this.stopped) {
+        await this.pollNow();
+      } else {
+        this.stopped = true;
+        this.activeController?.abort();
+      }
+      this.stopped = true;
+      this.activeController?.abort();
+      if (this.inFlight) await this.inFlight;
+      this.uploadRates = [];
+      this.downloadRates = [];
+      const sample = this._makeSample(this.lastStatus === 'unavailable' ? 'unavailable' : 'stopped', {
+        deltaUploadBytes: 0,
+        deltaDownloadBytes: 0,
+        final: true,
+      });
+      this.finalEmitted = true;
+      await this._emit(sample);
+      return sample;
+    })().finally(() => { this.stopPromise = null; });
+    return this.stopPromise;
   }
 }
 

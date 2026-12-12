@@ -13,6 +13,18 @@ const MAX_EXTRACTED_BYTES = 40 * 1024 * 1024;
 const MAX_RULE_FILES = 240;
 let updatePromise = null;
 
+async function renameWithRetry(source, target) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      await fs.rename(source, target);
+      return;
+    } catch (error) {
+      if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code) || attempt === 4) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 50 * (attempt + 1)));
+    }
+  }
+}
+
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let n = 0; n < 256; n += 1) {
@@ -50,6 +62,7 @@ function extractSstapZip(archive) {
   }
   if (entryCount > 2000 || centralOffset + centralSize > eocd) throw new Error('ZIP 中央目录超出安全范围');
   const extracted = new Map();
+  const seenLower = new Set();
   let cursor = centralOffset;
   let totalSize = 0;
   for (let index = 0; index < entryCount; index += 1) {
@@ -97,8 +110,16 @@ function extractSstapZip(archive) {
     if (ruleMatch) {
       const relative = ruleMatch[1];
       if (relative.includes('\\') || relative.split('/').some((part) => !part || part === '..')) throw new Error('规则文件路径异常');
-      extracted.set(`rules/${relative}`, output);
-    } else if (isLicense) extracted.set('LICENSE', output);
+      const key = `rules/${relative}`;
+      const normalizedKey = key.toLowerCase();
+      if (seenLower.has(normalizedKey)) throw new Error(`ZIP 包含重复规则条目（Windows 大小写冲突）：${key}`);
+      seenLower.add(normalizedKey);
+      extracted.set(key, output);
+    } else if (isLicense) {
+      if (seenLower.has('license')) throw new Error('ZIP 包含重复 LICENSE 条目');
+      seenLower.add('license');
+      extracted.set('LICENSE', output);
+    }
   }
   if (!extracted.has('LICENSE')) throw new Error('上游压缩包缺少 Apache LICENSE 文件');
   if (!extracted.has('rules/BypassCNandLan.rules')) throw new Error('上游压缩包缺少核心规则 BypassCNandLan.rules');
@@ -129,6 +150,13 @@ async function readResponseLimited(response, maxBytes, label) {
   return Buffer.concat(chunks, total);
 }
 
+function assertHttpsFinalUrl(response, label) {
+  if (!response?.url) return; // Custom test fetchers may omit Response.url.
+  let finalUrl;
+  try { finalUrl = new URL(response.url); } catch { throw new Error(`${label}返回了无效的最终 URL`); }
+  if (finalUrl.protocol !== 'https:') throw new Error(`${label}重定向不安全（不允许 HTTPS 降级）`);
+}
+
 async function fetchJson(url, timeoutMs = 30000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -138,6 +166,7 @@ async function fetchJson(url, timeoutMs = 30000) {
       redirect: 'follow',
       signal: controller.signal,
     });
+    assertHttpsFinalUrl(response, '上游版本信息下载');
     const data = await readResponseLimited(response, 1024 * 1024, '上游版本信息下载');
     return JSON.parse(data.toString('utf8'));
   } catch (error) {
@@ -155,6 +184,7 @@ async function fetchBuffer(url, maxBytes, label, timeoutMs = 60000) {
       redirect: 'follow',
       signal: controller.signal,
     });
+    assertHttpsFinalUrl(response, label);
     return await readResponseLimited(response, maxBytes, label);
   } catch (error) {
     if (error.name === 'AbortError') throw new Error(`${label}超时`);
@@ -258,14 +288,47 @@ async function updateSstapRuleLibrary(userDataPath, options = {}) {
       };
       await fs.writeFile(path.join(stage, 'manifest.json'), JSON.stringify(manifest, null, 2));
       if (options.validateManifest) await options.validateManifest(manifest, stage);
-      try { await fs.rename(stage, finalDirectory); }
+      try { await renameWithRetry(stage, finalDirectory); }
       catch (error) {
-        if (error.code !== 'EEXIST' && error.code !== 'ENOTEMPTY') throw error;
-        await fs.rm(stage, { recursive: true, force: true });
+        // Windows may report EPERM (instead of EEXIST/ENOTEMPTY) when the
+        // destination directory already exists. Only enter the replacement
+        // path when stat confirms that exact destination is present as a directory;
+        // a bare EPERM must remain a real failure.
+        let destinationIsDirectory = false;
+        if (error?.code === 'EPERM') {
+          try {
+            destinationIsDirectory = (await fs.stat(finalDirectory)).isDirectory();
+          } catch (statError) {
+            if (statError?.code !== 'ENOENT') throw statError;
+          }
+        }
+        if (!['EEXIST', 'ENOTEMPTY'].includes(error?.code)
+          && !(error?.code === 'EPERM' && destinationIsDirectory)) throw error;
+        let existingValid = false;
+        try {
+          const existing = JSON.parse(await fs.readFile(path.join(finalDirectory, 'manifest.json'), 'utf8'));
+          existingValid = existing?.version === revision && Array.isArray(existing.rules) && existing.rules.length >= 10;
+          if (existingValid) {
+            for (const item of existing.rules) {
+              if (typeof item.outputFile !== 'string' || !/^rules\/sstap-[a-f0-9]{16}\.json$/.test(item.outputFile)) { existingValid = false; break; }
+              await fs.access(path.join(finalDirectory, item.outputFile));
+            }
+          }
+        } catch { existingValid = false; }
+        if (existingValid) {
+          await fs.rm(stage, { recursive: true, force: true });
+        } else {
+          await fs.rm(finalDirectory, { recursive: true, force: true });
+          await renameWithRetry(stage, finalDirectory);
+        }
       }
       const tempPointer = `${paths.pointer}.${crypto.randomUUID()}.tmp`;
-      await fs.writeFile(tempPointer, JSON.stringify({ version: revision, updatedAt: manifest.updatedAt }));
-      await fs.rename(tempPointer, paths.pointer);
+      try {
+        await fs.writeFile(tempPointer, JSON.stringify({ version: revision, updatedAt: manifest.updatedAt }));
+        await renameWithRetry(tempPointer, paths.pointer);
+      } finally {
+        await fs.rm(tempPointer, { force: true }).catch(() => {});
+      }
       const dirs = (await fs.readdir(paths.versions, { withFileTypes: true }))
         .filter((item) => item.isDirectory() && /^[a-f0-9]{40}$/i.test(item.name))
         .map((item) => item.name).filter((name) => name !== revision);

@@ -31,25 +31,6 @@ async function findAvailablePort(host = '127.0.0.1') {
   });
 }
 
-function canConnect(host, port, timeoutMs = 500) {
-  return new Promise((resolve) => {
-    const socket = net.createConnection({ host, port });
-    const timer = setTimeout(() => {
-      socket.destroy();
-      resolve(false);
-    }, timeoutMs);
-    socket.once('connect', () => {
-      clearTimeout(timer);
-      socket.destroy();
-      resolve(true);
-    });
-    socket.once('error', () => {
-      clearTimeout(timer);
-      resolve(false);
-    });
-  });
-}
-
 function runCapture(executable, args, options = {}) {
   const timeoutMs = options.timeoutMs || 15000;
   const spawnImpl = options.spawnImpl || spawn;
@@ -271,15 +252,16 @@ class CoreController {
       this._emit();
     });
     child.once('close', async (code, signal) => {
-      if (!session.stopping && session.status !== 'error') {
+      const wasStopping = session.stopping;
+      if (!wasStopping && session.status !== 'error') {
         session.status = 'error';
         session.lastError = `sing-box 意外退出（代码 ${code ?? '未知'}${signal ? `，信号 ${signal}` : ''}）`;
-      } else if (session.stopping) {
+      } else if (wasStopping) {
         session.status = 'disconnected';
       }
-      await this._stopTrafficMonitor(session).catch(() => {});
+      await this._stopTrafficMonitor(session, { pollFinal: false }).catch(() => {});
       await fs.rm(configPath, { force: true }).catch(() => {});
-      if (this.session === session) this._emit();
+      if (!wasStopping && this.session === session) this._emit();
     });
 
     try {
@@ -292,12 +274,13 @@ class CoreController {
       return this.getStatus();
     } catch (error) {
       session.lastError = String(error.message || error);
-      await this._stopTrafficMonitor(session).catch(() => {});
+      await this._stopTrafficMonitor(session, { pollFinal: false }).catch(() => {});
       session.stopping = true;
       try { child.kill('SIGTERM'); } catch { /* Process may have exited. */ }
       await Promise.race([session.exitPromise, delay(4000)]);
       if (session.exitCode === null) {
         try { child.kill('SIGKILL'); } catch { /* Process may have exited. */ }
+        await Promise.race([session.exitPromise, delay(2000)]);
       }
       await fs.rm(configPath, { force: true }).catch(() => {});
       if (this.session === session) this.session = null;
@@ -326,11 +309,11 @@ class CoreController {
     }
   }
 
-  async _stopTrafficMonitor(session) {
+  async _stopTrafficMonitor(session, options = { pollFinal: true }) {
     const monitor = session?.trafficMonitor;
     if (!monitor) return;
     session.trafficMonitor = null;
-    await monitor.stop({ pollFinal: true });
+    await monitor.stop(options);
   }
 
   async _waitForProxy(session, timeoutMs) {

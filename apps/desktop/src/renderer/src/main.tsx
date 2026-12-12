@@ -139,7 +139,9 @@ function App() {
 
   function applyState(next: SstapState, message: string) {
     setState(next);
-    if (!next.nodes.some((node) => node.id === selectedNodeId)) setSelectedNodeId(next.nodes[0]?.id || '');
+    const validIds = new Set(next.nodes.map((node) => node.id));
+    if (!validIds.has(selectedNodeId)) setSelectedNodeId(next.nodes[0]?.id || '');
+    setBatchSelectedNodeIds((current) => current.filter((id) => validIds.has(id)));
     setImportErrors((next.errors || []).map((item) => ({ line: item.line, message: item.message })));
     if (next.refreshPreserved) {
       setNotice('订阅更新未应用；旧节点列表已完整保留');
@@ -211,8 +213,10 @@ function App() {
   }
 
   async function removeNode(id: string) {
-    if (coreStatus.connected && coreStatus.nodeId === id) {
-      setError('该节点正在连接中，请先断开代理，再删除节点。');
+    const coreActive = coreStatus.nodeId === id && ['starting', 'connected', 'stopping'].includes(coreStatus.status);
+    const tunActive = tunStatus.nodeId === id && ['requested', 'awaiting_uac', 'starting', 'running', 'stopping', 'cleanup_error'].includes(tunStatus.status);
+    if (coreActive || tunActive) {
+      setError('该节点正在连接或等待清理，请先安全断开代理，再删除节点。');
       return;
     }
     await runAction(() => window.sstap.deleteNode(id), '节点已删除');
@@ -229,6 +233,11 @@ function App() {
     setBatchSelectedNodeIds((current) => selected
       ? (current.includes(nodeId) ? current : [...current, nodeId])
       : current.filter((id) => id !== nodeId));
+  }
+
+  function setAllBatchNodesSelected(selected: boolean) {
+    if (!state) return;
+    setBatchSelectedNodeIds(selected ? state.nodes.map((node) => node.id) : []);
   }
 
   async function startBatchNodeTest(scope: 'all' | 'selected') {
@@ -286,12 +295,12 @@ function App() {
     try {
       const next = await window.sstap.updateRuleLibrary();
       setRuleLibrary(next);
-      if (state) {
-        const installedIds = new Set(next.rules.map((item) => item.id));
-        const selected = state.settings.enabledRuleIds || [];
-        const kept = selected.filter((id) => installedIds.has(id));
-        if (kept.length !== selected.length) setState(await window.sstap.saveSettings({ enabledRuleIds: kept }));
-      }
+      const latestState = await window.sstap.getState();
+      const installedIds = new Set(next.rules.map((item) => item.id));
+      const selected = latestState.settings.enabledRuleIds || [];
+      const kept = selected.filter((id) => installedIds.has(id));
+      if (kept.length !== selected.length) await window.sstap.saveSettings({ enabledRuleIds: kept });
+      setState(await window.sstap.getState());
       setNotice(next.unchanged
         ? 'SSTap 规则库已是最新版本（' + next.ruleCount + ' 条规则）'
         : '规则库更新完成：转换 ' + next.ruleCount + ' 条规则，共 ' + next.totalCidrs.toLocaleString() + ' 条 IP 网段' + (next.skipped.length ? '；跳过 ' + next.skipped.length + ' 个不兼容文件' : ''));
@@ -329,8 +338,7 @@ function App() {
   }
 
   async function saveCustomRules() {
-    const success = await runAction(() => window.sstap.saveSettings({ customRulesText }), '自定义规则已保存');
-    if (success && state) setState({ ...state, settings: { ...state.settings, customRulesText } });
+    await runAction(() => window.sstap.saveSettings({ customRulesText }), '自定义规则已保存');
   }
 
   async function recheckCore() {
@@ -415,11 +423,18 @@ function App() {
   if (loading) return <div className="boot-screen"><div className="brand-mark">S</div><div className="boot-title">SSTap Next</div><div className="boot-subtitle">正在读取本地配置…</div></div>;
   if (!state) return <div className="boot-screen"><div className="boot-title">无法读取本地数据</div><p>{error}</p></div>;
 
-  const coreLabel = tunStatus.connected ? `系统 TUN 运行中 · ${tunStatus.mode || 'global'}` : coreStatus.connected ? `本地代理运行中 · ${coreStatus.proxyPort}`
-    : coreStatus.status === 'starting' ? '核心正在启动…'
-      : coreStatus.status === 'stopping' ? '正在断开…'
-        : coreStatus.status === 'error' ? '核心连接失败'
-          : (coreInfo.installed ? '核心已安装' : '尚未安装 sing-box');
+  const anyConnected = Boolean(tunStatus.connected || coreStatus.connected);
+  const anyError = ['cleanup_error', 'error'].includes(tunStatus.status) || coreStatus.status === 'error';
+  const coreLabel = tunStatus.connected ? `系统 TUN 运行中 · ${tunStatus.mode || 'global'}`
+    : tunStatus.status === 'cleanup_error' ? 'TUN 清理异常（已锁定）'
+      : tunStatus.status === 'awaiting_uac' ? '等待 UAC 授权…'
+        : tunStatus.status === 'starting' ? '系统 TUN 正在启动…'
+          : tunStatus.status === 'stopping' ? '系统 TUN 正在断开…'
+            : coreStatus.connected ? `本地代理运行中 · ${coreStatus.proxyPort}`
+              : coreStatus.status === 'starting' ? '核心正在启动…'
+                : coreStatus.status === 'stopping' ? '正在断开…'
+                  : anyError ? '核心连接失败'
+                    : (coreInfo.installed ? '核心已安装' : '尚未安装 sing-box');
 
   return (
     <div className="app-shell">
@@ -440,13 +455,13 @@ function App() {
       </aside>
 
       <main className="main-area">
-        <header className="topbar"><div><div className="eyebrow">SSTAP NEXT / WINDOWS</div><div className="page-title">{{ home: '连接中心', nodes: '节点管理', rules: '分流模式', speed: '节点测速', settings: '软件设置' }[page]}</div></div><div className="topbar-right"><span className={`core-status ${coreStatus.connected ? 'connected' : ''} ${coreStatus.status === 'error' ? 'error' : ''}`}><i />{coreLabel}</span><div className="avatar">SN</div></div></header>
+        <header className="topbar"><div><div className="eyebrow">SSTAP NEXT / WINDOWS</div><div className="page-title">{{ home: '连接中心', nodes: '节点管理', rules: '分流模式', speed: '节点测速', settings: '软件设置' }[page]}</div></div><div className="topbar-right"><span className={`core-status ${anyConnected ? 'connected' : ''} ${anyError ? 'error' : ''}`}><i />{coreLabel}</span><div className="avatar">SN</div></div></header>
 
         {notice && <div className="notice"><span>✓</span><div>{notice}</div><button onClick={() => setNotice('')}>×</button></div>}
         {error && <div className="error-banner"><span>!</span><div>{error}</div><button onClick={() => setError('')}>×</button></div>}
 
         {page === 'home' && <HomePage state={state} traffic={traffic} selectedNode={selectedNode} onPage={setPage} coreStatus={coreStatus} tunStatus={tunStatus} tunBusy={tunBusy} toggleTun={toggleTunConnection} coreInfo={coreInfo} coreBusy={coreBusy} speedTestBusy={speedTestBusy || batchTestBusy} toggleConnection={toggleConnection} runSpeedTest={runSelectedSpeedTest} recheckCore={recheckCore} ruleLibraryBusy={ruleLibraryBusy} />}
-        {page === 'nodes' && <NodesPage state={state} importErrors={importErrors} busy={busy || coreBusy || speedTestBusy || batchTestBusy} importText={importText} setImportText={setImportText} pasteFromClipboard={pasteFromClipboard} importClipboard={importClipboard} subscriptionUrl={subscriptionUrl} setSubscriptionUrl={setSubscriptionUrl} subscriptionName={subscriptionName} setSubscriptionName={setSubscriptionName} addSubscription={addSubscription} refreshSubscription={refreshSubscription} deleteSubscription={deleteSubscription} selectedNodeId={selectedNodeId} setSelectedNodeId={setSelectedNodeId} activeNodeId={coreStatus.connected ? coreStatus.nodeId || '' : tunStatus.connected ? tunStatus.nodeId || '' : ''} removeNode={removeNode} batchSelectedNodeIds={batchSelectedNodeIds} toggleBatchNodeSelection={toggleBatchNodeSelection} batchConcurrency={batchConcurrency} setBatchConcurrency={setBatchConcurrency} downloadThreads={threads} setDownloadThreads={setThreads} saveBatchSettings={saveBatchSettings} batchTesting={batchTestBusy} batchProgress={batchTestProgress} startBatchNodeTest={startBatchNodeTest} cancelBatchNodeTest={cancelBatchNodeTest} />}
+        {page === 'nodes' && <NodesPage state={state} importErrors={importErrors} busy={busy || coreBusy || speedTestBusy || batchTestBusy} importText={importText} setImportText={setImportText} pasteFromClipboard={pasteFromClipboard} importClipboard={importClipboard} subscriptionUrl={subscriptionUrl} setSubscriptionUrl={setSubscriptionUrl} subscriptionName={subscriptionName} setSubscriptionName={setSubscriptionName} addSubscription={addSubscription} refreshSubscription={refreshSubscription} deleteSubscription={deleteSubscription} selectedNodeId={selectedNodeId} setSelectedNodeId={setSelectedNodeId} activeNodeId={coreStatus.connected ? coreStatus.nodeId || '' : tunStatus.connected ? tunStatus.nodeId || '' : ''} removeNode={removeNode} batchSelectedNodeIds={batchSelectedNodeIds} toggleBatchNodeSelection={toggleBatchNodeSelection} setAllBatchNodesSelected={setAllBatchNodesSelected} batchConcurrency={batchConcurrency} setBatchConcurrency={setBatchConcurrency} downloadThreads={threads} setDownloadThreads={setThreads} saveBatchSettings={saveBatchSettings} batchTesting={batchTestBusy} batchProgress={batchTestProgress} startBatchNodeTest={startBatchNodeTest} cancelBatchNodeTest={cancelBatchNodeTest} />}
         {page === 'rules' && <RulesPage mode={state.settings.mode} saveMode={saveMode} busy={busy} customRulesText={customRulesText} setCustomRulesText={setCustomRulesText} saveCustomRules={saveCustomRules} tunConnected={tunStatus.connected || false} tunLocked={tunRulesLocked || ruleLibraryBusy} ruleLibrary={ruleLibrary} ruleLibraryBusy={ruleLibraryBusy} ruleSearch={ruleSearch} setRuleSearch={setRuleSearch} updateRuleLibrary={updateRuleLibrary} enabledRuleIds={state.settings.enabledRuleIds || []} toggleSstapRule={toggleSstapRule} />}
         {page === 'speed' && <SpeedPage speedUrl={speedUrl} setSpeedUrl={setSpeedUrl} speedBytes={speedBytes} setSpeedBytes={setSpeedBytes} threads={threads} setThreads={setThreads} save={saveSpeedSettings} busy={busy || batchTestBusy} selectedNode={selectedNode} runTest={runSelectedSpeedTest} testing={speedTestBusy} progress={speedProgress} latestResult={latestSpeedResult || state.speedResults?.[0] || null} history={state.speedResults || []} cancelTest={cancelSelectedSpeedTest} />}
         {page === 'settings' && <SettingsPage state={state} coreInfo={coreInfo} tunLocked={tunRulesLocked || ruleLibraryBusy} saveDnsStrategy={saveDnsStrategy} openCoreFolder={openCoreFolder} />}
@@ -509,8 +524,8 @@ function HomePage(props: {
   return <div className="content-grid">
     <section className="hero-card">
       <div className="hero-top"><div><div className="hero-kicker">SING-BOX CORE / WINDOWS TUN</div><h1>让节点接管，<br /><span>整个系统的流量。</span></h1><p>系统级接管通过 sing-box TUN + Wintun 完成；启动时会请求 UAC，退出前主动清理，并由 Agent 心跳看门狗防止桌面端崩溃后留下隧道。</p></div><div className="hero-orbit"><div className="orbit-ring ring-one"/><div className="orbit-ring ring-two"/><div className="orbit-core">S</div></div></div>
-      <div className="connect-panel"><div><div className="muted-label">{connected ? '当前已连接节点' : '当前选择节点'}</div><div className="selected-node">{shownNode ? shownNode.name : (props.coreStatus.nodeName || '尚未选择节点')}</div><div className="node-subline">{shownNode ? `${shownNode.type.toUpperCase()} · ${shownNode.server}:${shownNode.server_port}` : '请先导入或选择一个节点'}</div>{selectedDiffersFromActive && <div className="next-node-hint">下一次连接目标：{props.selectedNode!.name}</div>}{tunConnected && <div className="local-proxy-address">系统 TUN 已启动：{props.tunStatus.mode || 'global'} · {props.tunStatus.interfaceName || 'SSTap Next'} · 节点公网连通性尚未验证</div>}{connected && <div className="local-proxy-address">SOCKS5 / HTTP：127.0.0.1:{props.coreStatus.proxyPort}</div>}</div><div className="connect-actions"><button className={`connect-button ${tunConnected ? 'connected' : 'ready'}`} disabled={tunButtonDisabled} title={tunButtonTitle} onClick={props.toggleTun}>{tunActionLabel} <span>{tunConnected ? '×' : '↗'}</span></button><button className={`button ${connected ? 'button-primary' : 'button-quiet'}`} disabled={props.coreBusy || props.tunBusy || props.speedTestBusy || (!props.selectedNode && !connected) || ['starting', 'stopping'].includes(props.coreStatus.status) || tunConnected} onClick={props.toggleConnection}>{actionLabel}</button><button className="button button-quiet" disabled={!props.selectedNode || props.coreBusy || props.tunBusy || props.speedTestBusy || !props.coreInfo.installed || (connected && props.coreStatus.nodeId !== props.selectedNode.id) || tunConnected} title={tunConnected ? '系统 TUN 已接管流量，无需另行测试本地代理' : undefined} onClick={props.runSpeedTest}>{props.speedTestBusy ? '测速中…' : '测试节点'}</button></div></div>{tunButtonDisabled && !tunConnected && <div className="connect-disabled-reason">{tunBlockedByCleanup ? '检测到上次 TUN 清理异常，已保护性锁定系统接管。请先处理错误状态。' : tunBlockedByMissingCore ? '尚未找到 sing-box 核心，请在软件设置中检查内核目录。' : !props.selectedNode ? '先导入并选择一个节点，系统接管按钮即可启动。' : connected ? '请先断开本地代理，再启动系统级接管。' : '当前操作尚未结束，请稍候再试。'}</div>}
-      <div className="hero-foot"><span className={`status-pulse ${connected ? 'running' : ''}`}/>{connected ? `本机代理已监听 127.0.0.1:${props.coreStatus.proxyPort}；不会自动接管其他程序` : props.coreInfo.installed ? `核心已就绪：${props.coreInfo.version || 'sing-box'}` : '未找到 sing-box.exe；请先运行 scripts\\Fetch-SingBox.ps1'}</div>
+      <div className="connect-panel"><div><div className="muted-label">{connected || tunConnected ? '当前已连接节点' : '当前选择节点'}</div><div className="selected-node">{shownNode ? shownNode.name : (props.tunStatus.nodeName || props.coreStatus.nodeName || '尚未选择节点')}</div><div className="node-subline">{shownNode ? `${shownNode.type.toUpperCase()} · ${shownNode.server}:${shownNode.server_port}` : '请先导入或选择一个节点'}</div>{selectedDiffersFromActive && <div className="next-node-hint">下一次连接目标：{props.selectedNode!.name}</div>}{tunConnected && <div className="local-proxy-address">系统 TUN 已启动：{props.tunStatus.mode || 'global'} · {props.tunStatus.interfaceName || 'SSTap Next'} · 节点公网连通性尚未验证</div>}{connected && <div className="local-proxy-address">SOCKS5 / HTTP：127.0.0.1:{props.coreStatus.proxyPort}</div>}</div><div className="connect-actions"><button className={`connect-button ${tunConnected ? 'connected' : 'ready'}`} disabled={tunButtonDisabled} title={tunButtonTitle} onClick={props.toggleTun}>{tunActionLabel} <span>{tunConnected ? '×' : '↗'}</span></button><button className={`button ${connected ? 'button-primary' : 'button-quiet'}`} disabled={props.coreBusy || props.tunBusy || props.speedTestBusy || (!props.selectedNode && !connected) || ['starting', 'stopping'].includes(props.coreStatus.status) || tunConnected} onClick={props.toggleConnection}>{actionLabel}</button><button className="button button-quiet" disabled={!props.selectedNode || props.coreBusy || props.tunBusy || props.speedTestBusy || !props.coreInfo.installed || (connected && props.coreStatus.nodeId !== props.selectedNode.id) || tunConnected} title={tunConnected ? '系统 TUN 已接管流量，无需另行测试本地代理' : undefined} onClick={props.runSpeedTest}>{props.speedTestBusy ? '测速中…' : '测试节点'}</button></div></div>{tunButtonDisabled && !tunConnected && <div className="connect-disabled-reason">{tunBlockedByCleanup ? '检测到上次 TUN 清理异常，已保护性锁定系统接管。请先处理错误状态。' : tunBlockedByMissingCore ? '尚未找到 sing-box 核心，请在软件设置中检查内核目录。' : !props.selectedNode ? '先导入并选择一个节点，系统接管按钮即可启动。' : connected ? '请先断开本地代理，再启动系统级接管。' : '当前操作尚未结束，请稍候再试。'}</div>}
+      <div className="hero-foot"><span className={`status-pulse ${connected || tunConnected ? 'running' : ''}`}/>{tunConnected ? `系统 TUN 已接管流量（${props.tunStatus.mode || 'global'} · ${props.tunStatus.interfaceName || 'SSTap Next'}）` : connected ? `本机代理已监听 127.0.0.1:${props.coreStatus.proxyPort}；不会自动接管其他程序` : props.coreInfo.installed ? `核心已就绪：${props.coreInfo.version || 'sing-box'}` : '未找到 sing-box.exe；请先运行 scripts\\Fetch-SingBox.ps1'}</div>
       {props.coreStatus.status === 'error' && props.coreStatus.lastError && <div className="core-error-text">{props.coreStatus.lastError}</div>}{props.tunStatus.lastError && <div className="core-error-text">系统 TUN：{props.tunStatus.lastError}</div>}{props.tunStatus.logPath && <div className="helper-text">Agent 日志：{props.tunStatus.logPath}</div>}{!props.coreInfo.installed && <button className="button button-quiet core-recheck-button" disabled={props.coreBusy} onClick={props.recheckCore}>{props.coreBusy ? '正在检查…' : '重新检查 sing-box 核心'}</button>}{(props.coreStatus.logs?.length || 0) > 0 && <details className="core-log-details"><summary>查看核心日志（最近 {Math.min(props.coreStatus.logs?.length || 0, 12)} 行）</summary><pre>{props.coreStatus.logs?.slice(-12).join('\n')}</pre></details>}
     </section>
     <section className="traffic-card">
@@ -559,6 +574,7 @@ function NodesPage(props: {
   subscriptionUrl: string; setSubscriptionUrl: (v: string) => void; subscriptionName: string; setSubscriptionName: (v: string) => void; addSubscription: () => void; refreshSubscription: (id: string) => void; deleteSubscription: (id: string, name: string) => void;
   selectedNodeId: string; setSelectedNodeId: (v: string) => void; activeNodeId: string; removeNode: (id: string) => void;
   batchSelectedNodeIds: string[]; toggleBatchNodeSelection: (id: string, selected: boolean) => void;
+  setAllBatchNodesSelected: (selected: boolean) => void;
   batchConcurrency: string; setBatchConcurrency: (value: string) => void;
   downloadThreads: string; setDownloadThreads: (value: string) => void; saveBatchSettings: () => void;
   batchTesting: boolean; batchProgress: SstapBatchTestProgress;
@@ -618,7 +634,7 @@ function NodesPage(props: {
     <section className="panel-card">
       <div className="panel-heading">
         <div><div className="panel-title">我的节点 <span className="count-badge">{props.state.nodes.length}</span></div><div className="panel-desc">批量检测结果直接显示在这里；勾选节点可单独检测。</div></div>
-        <button className="button button-quiet" disabled={props.busy || props.state.nodes.length === 0} onClick={() => props.state.nodes.forEach((node) => props.toggleBatchNodeSelection(node.id, !allSelected))}>{allSelected ? '全不选' : '全选节点'}</button>
+        <button className="button button-quiet" disabled={props.busy || props.state.nodes.length === 0} onClick={() => props.setAllBatchNodesSelected(!allSelected)}>{allSelected ? '全不选' : '全选节点'}</button>
       </div>
       <div className="batch-toolbar">
         <div className="batch-setting"><label>同时测速节点数</label><select className="text-input" value={props.batchConcurrency} disabled={props.busy} onChange={(event) => props.setBatchConcurrency(event.target.value)}>{['1','2','4','8','16','32'].map((value) => <option key={value} value={value}>{value} 个节点</option>)}</select></div>
@@ -738,6 +754,11 @@ function RulesPage({ mode, saveMode, busy, customRulesText, setCustomRulesText, 
   </div>;
 }
 
+function safeHostname(rawUrl?: string): string {
+  if (!rawUrl) return '—';
+  try { return new URL(rawUrl).hostname; } catch { return rawUrl; }
+}
+
 function SpeedPage(props: {
   speedUrl: string;
   setSpeedUrl: (v: string) => void;
@@ -756,7 +777,7 @@ function SpeedPage(props: {
   cancelTest: () => void;
 }) {
   const ratio = Math.max(0, Math.min(1, props.progress.ratio || 0));
-  return <div className="page-stack"><div className="page-intro"><div><h2>节点测速</h2><p>通过所选节点的本地 SOCKS5 代理下载，不会绕过节点直接测速；结果按节点保存。</p></div><span className="pill pill-green">真实下载已接入</span></div><div className="two-column"><section className="panel-card"><div className="panel-heading"><div><div className="panel-title">测速参数</div><div className="panel-desc">所有节点使用相同的测速源、下载量和线程数。</div></div></div><label>测速文件 URL</label><input className="text-input" value={props.speedUrl} onChange={(event) => props.setSpeedUrl(event.target.value)} placeholder="https://example.com/1GB.bin" /><div className="helper-text">默认 Hetzner 1 GB 测试文件；主测速源被拒绝或不可用时，会自动尝试其他官方镜像。自定义地址建议支持 HTTP Range。</div><label>目标下载量</label><div className="preset-row"><button className={props.speedBytes === '10000000' ? 'preset active' : 'preset'} onClick={() => props.setSpeedBytes('10000000')}>10 MB</button><button className={props.speedBytes === '100000000' ? 'preset active' : 'preset'} onClick={() => props.setSpeedBytes('100000000')}>100 MB</button><button className={props.speedBytes === '500000000' ? 'preset active' : 'preset'} onClick={() => props.setSpeedBytes('500000000')}>500 MB</button></div><input className="text-input" type="number" min="1000000" max="1000000000" value={props.speedBytes} onChange={(event) => props.setSpeedBytes(event.target.value)} /><div className="helper-text">范围 1 MB 至 1 GB；测速流式读取，文件不会写入磁盘。</div><label>并发线程</label><select className="text-input" value={props.threads} onChange={(event) => props.setThreads(event.target.value)}><option value="1">单线程（推荐，观察单连接表现）</option><option value="2">2 线程</option><option value="4">4 线程</option><option value="8">8 线程</option><option value="16">16 线程</option><option value="32">32 线程</option></select><div className="form-row speed-action-row"><button className="button button-quiet" disabled={props.busy} onClick={props.save}>保存测速设置</button><button className="button button-primary" disabled={props.busy || props.testing || !props.selectedNode} onClick={props.runTest}>{props.testing ? '正在测速…' : '测试当前节点'}</button>{props.testing && <button className="button button-quiet danger-text" onClick={props.cancelTest}>取消测速</button>}</div><div className="security-note">测试期间如未连接该节点，软件会临时启动核心，完成后自动停止；若已连接同一节点则复用当前连接。</div></section><section className="panel-card speed-info"><div className="panel-heading"><div><div className="panel-title">测速结果</div><div className="panel-desc">{props.selectedNode ? `当前选择：${props.selectedNode.name}` : '请先选择一个节点'}</div></div></div>{props.testing && <div className="speed-progress-wrap"><div className="speed-progress-label"><span>{formatBytes(props.progress.receivedBytes || 0)} / {formatBytes(props.progress.totalBytes || Number(props.speedBytes) || 0)}</span><b>{Math.round(ratio * 100)}%</b></div><div className="speed-progress-track"><div className="speed-progress-value" style={{ width: `${ratio * 100}%` }} /></div><small>{props.progress.completedWorkers || 0} / {props.progress.threads || Number(props.threads) || 1} 个下载线程完成</small>{props.progress.message && <small className="speed-fallback-message">{props.progress.message}</small>}</div>}{props.latestResult ? <><div className="speed-result-hero"><div><span>平均下载速度</span><b>{props.latestResult.averageMbps.toFixed(2)} <small>Mbps</small></b></div><div className="speed-result-badge">{props.latestResult.threads} 线程</div></div><div className="metric-list"><div><span>峰值采样速度</span><b>{props.latestResult.peakMbps.toFixed(2)} Mbps</b></div><div><span>HTTP 响应延迟</span><b>{props.latestResult.latencyMs} ms</b></div><div><span>实际下载量</span><b>{formatBytes(props.latestResult.bytes)}</b></div><div><span>下载耗时</span><b>{(props.latestResult.elapsedMs / 1000).toFixed(2)} 秒</b></div><div><span>测速节点</span><b>{props.latestResult.nodeName}</b></div><div><span>测试源</span><b>{new URL(props.latestResult.url).hostname}</b></div><div><span>测试时间</span><b>{new Date(props.latestResult.testedAt).toLocaleString()}</b></div></div></> : <div className="empty-state speed-empty"><div className="empty-icon">↗</div><b>还没有测速结果</b><p>保存参数后，点击“测试当前节点”开始实际下载。</p></div>}{(props.progress.status === 'error' || props.progress.status === 'cancelled') && props.progress.message && <div className={props.progress.status === 'error' ? 'speed-error-text' : 'speed-cancel-text'}>{props.progress.message}</div>}{props.history.length > 0 && <div className="speed-history"><div className="panel-title">最近测速记录</div>{props.history.slice(0, 8).map((item, index) => <div className="speed-history-row" key={`${item.testedAt}-${item.nodeId}-${index}`}><div><b>{item.nodeName}</b><small>{new Date(item.testedAt).toLocaleString()} · {item.threads} 线程 · {formatBytes(item.bytes)}</small></div><div><strong>{item.averageMbps.toFixed(2)} Mbps</strong><small>{item.latencyMs} ms</small></div></div>)}</div>}</section></div></div>;
+  return <div className="page-stack"><div className="page-intro"><div><h2>节点测速</h2><p>通过所选节点的本地 SOCKS5 代理下载，不会绕过节点直接测速；结果按节点保存。</p></div><span className="pill pill-green">真实下载已接入</span></div><div className="two-column"><section className="panel-card"><div className="panel-heading"><div><div className="panel-title">测速参数</div><div className="panel-desc">所有节点使用相同的测速源、下载量和线程数。</div></div></div><label>测速文件 URL</label><input className="text-input" value={props.speedUrl} onChange={(event) => props.setSpeedUrl(event.target.value)} placeholder="https://example.com/1GB.bin" /><div className="helper-text">默认 Hetzner 1 GB 测试文件；主测速源被拒绝或不可用时，会自动尝试其他官方镜像。自定义地址建议支持 HTTP Range。</div><label>目标下载量</label><div className="preset-row"><button className={props.speedBytes === '10000000' ? 'preset active' : 'preset'} onClick={() => props.setSpeedBytes('10000000')}>10 MB</button><button className={props.speedBytes === '100000000' ? 'preset active' : 'preset'} onClick={() => props.setSpeedBytes('100000000')}>100 MB</button><button className={props.speedBytes === '500000000' ? 'preset active' : 'preset'} onClick={() => props.setSpeedBytes('500000000')}>500 MB</button></div><input className="text-input" type="number" min="1000000" max="1000000000" value={props.speedBytes} onChange={(event) => props.setSpeedBytes(event.target.value)} /><div className="helper-text">范围 1 MB 至 1 GB；测速流式读取，文件不会写入磁盘。</div><label>并发线程</label><select className="text-input" value={props.threads} onChange={(event) => props.setThreads(event.target.value)}><option value="1">单线程（推荐，观察单连接表现）</option><option value="2">2 线程</option><option value="4">4 线程</option><option value="8">8 线程</option><option value="16">16 线程</option><option value="32">32 线程</option></select><div className="form-row speed-action-row"><button className="button button-quiet" disabled={props.busy} onClick={props.save}>保存测速设置</button><button className="button button-primary" disabled={props.busy || props.testing || !props.selectedNode} onClick={props.runTest}>{props.testing ? '正在测速…' : '测试当前节点'}</button>{props.testing && <button className="button button-quiet danger-text" onClick={props.cancelTest}>取消测速</button>}</div><div className="security-note">测试期间如未连接该节点，软件会临时启动核心，完成后自动停止；若已连接同一节点则复用当前连接。</div></section><section className="panel-card speed-info"><div className="panel-heading"><div><div className="panel-title">测速结果</div><div className="panel-desc">{props.selectedNode ? `当前选择：${props.selectedNode.name}` : '请先选择一个节点'}</div></div></div>{props.testing && <div className="speed-progress-wrap"><div className="speed-progress-label"><span>{formatBytes(props.progress.receivedBytes || 0)} / {formatBytes(props.progress.totalBytes || Number(props.speedBytes) || 0)}</span><b>{Math.round(ratio * 100)}%</b></div><div className="speed-progress-track"><div className="speed-progress-value" style={{ width: `${ratio * 100}%` }} /></div><small>{props.progress.completedWorkers || 0} / {props.progress.threads || Number(props.threads) || 1} 个下载线程完成</small>{props.progress.message && <small className="speed-fallback-message">{props.progress.message}</small>}</div>}{props.latestResult ? <><div className="speed-result-hero"><div><span>平均下载速度</span><b>{props.latestResult.averageMbps.toFixed(2)} <small>Mbps</small></b></div><div className="speed-result-badge">{props.latestResult.threads} 线程</div></div><div className="metric-list"><div><span>峰值采样速度</span><b>{props.latestResult.peakMbps.toFixed(2)} Mbps</b></div><div><span>HTTP 响应延迟</span><b>{props.latestResult.latencyMs} ms</b></div><div><span>实际下载量</span><b>{formatBytes(props.latestResult.bytes)}</b></div><div><span>下载耗时</span><b>{(props.latestResult.elapsedMs / 1000).toFixed(2)} 秒</b></div><div><span>测速节点</span><b>{props.latestResult.nodeName}</b></div><div><span>测试源</span><b>{safeHostname(props.latestResult.url)}</b></div><div><span>测试时间</span><b>{new Date(props.latestResult.testedAt).toLocaleString()}</b></div></div></> : <div className="empty-state speed-empty"><div className="empty-icon">↗</div><b>还没有测速结果</b><p>保存参数后，点击“测试当前节点”开始实际下载。</p></div>}{(props.progress.status === 'error' || props.progress.status === 'cancelled') && props.progress.message && <div className={props.progress.status === 'error' ? 'speed-error-text' : 'speed-cancel-text'}>{props.progress.message}</div>}{props.history.length > 0 && <div className="speed-history"><div className="panel-title">最近测速记录</div>{props.history.slice(0, 8).map((item, index) => <div className="speed-history-row" key={`${item.testedAt}-${item.nodeId}-${index}`}><div><b>{item.nodeName}</b><small>{new Date(item.testedAt).toLocaleString()} · {item.threads} 线程 · {formatBytes(item.bytes)}</small></div><div><strong>{item.averageMbps.toFixed(2)} Mbps</strong><small>{item.latencyMs} ms</small></div></div>)}</div>}</section></div></div>;
 }
 
 function SettingsPage({ state, coreInfo, tunLocked, saveDnsStrategy, openCoreFolder }: {

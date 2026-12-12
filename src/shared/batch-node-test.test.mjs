@@ -45,6 +45,35 @@ test('parses Windows ping latency and packet loss, including fully blocked ICMP'
   assert.equal(blocked.lossPercent, 100);
 });
 
+test('ignores Windows RTT summary statistics and parses packet loss with garbled OEM labels', () => {
+  const partialGarbled = [
+    'Ping 65.49.237.84 32 bytes:',
+    '65.49.237.84 reply: bytes=32 time=100ms TTL=49',
+    'Request timed out.',
+    'Request timed out.',
+    '65.49.237.84 Ping statistics:',
+    'Packets: Sent = 3, Received = 1, Lost = 2 (66% �ʧ)',
+    'Approximate round trip times in milli-seconds:',
+    'Minimum = 100ms, Maximum = 100ms, Average = 100ms',
+  ].join('\n');
+  const parsed = parseIcmpOutput(partialGarbled, '', 3);
+  assert.equal(parsed.status, 'ok');
+  assert.equal(parsed.received, 1);
+  assert.equal(parsed.lossPercent, 66);
+  assert.equal(parsed.averageMs, 100);
+
+  const english = [
+    'Reply from 1.1.1.1: bytes=32 time=10ms TTL=58',
+    'Reply from 1.1.1.1: bytes=32 time=10ms TTL=58',
+    'Reply from 1.1.1.1: bytes=32 time=100ms TTL=58',
+    'Packets: Sent = 3, Received = 3, Lost = 0 (0% loss),',
+    'Minimum = 10ms, Maximum = 100ms, Average = 40ms',
+  ].join('\n');
+  const parsedEnglish = parseIcmpOutput(english, '', 3);
+  assert.equal(parsedEnglish.received, 3);
+  assert.equal(parsedEnglish.averageMs, 40);
+});
+
 test('parses localized Chinese Windows ping output', () => {
   const output = [
     '正在 Ping 1.1.1.1 具有 32 字节的数据:',
