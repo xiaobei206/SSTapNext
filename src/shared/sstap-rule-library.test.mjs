@@ -52,9 +52,44 @@ test('failed conversion leaves the previous active rule library untouched', asyn
 
 test('rejects case-colliding ZIP rule paths on Windows', () => {
   const archive = makeZip({
-    'SSTap-Rule-master/rules/BypassCNandLan.rules': '#BypassCNandLan,CN直连,1,1,1,0,0,0\\n1.0.1.0/24',
-    'SSTap-Rule-master/rules/bypasscnandlan.rules': '#CaseCollision,CN直连,1,1,1,0,0,0\\n2.0.0.0/8',
+    'SSTap-Rule-master/rules/BypassCNandLan.rules': '#BypassCNandLan,CN直连,1,1,1,0,0,0\n1.0.1.0/24',
+    'SSTap-Rule-master/rules/bypasscnandlan.rules': '#CaseCollision,CN直连,1,1,1,0,0,0\n2.0.0.0/8',
     'SSTap-Rule-master/LICENSE': 'Apache License 2.0',
   });
   assert.throws(() => extractSstapZip(archive), /Windows 大小写冲突/);
+});
+
+test('replaces a corrupt pre-existing version directory when installing the same revision', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'sstap-rule-corrupt-version-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const sha = 'd'.repeat(40);
+  const versions = path.join(root, 'rules', 'sstap-rule-library', 'versions');
+  const corruptDirectory = path.join(versions, sha);
+  const corruptMarker = path.join(corruptDirectory, 'corrupt-marker.txt');
+  await fs.mkdir(path.join(corruptDirectory, 'rules'), { recursive: true });
+  await fs.writeFile(path.join(corruptDirectory, 'manifest.json'), JSON.stringify({
+    version: sha,
+    rules: [{ outputFile: '../outside.json' }],
+  }));
+  await fs.writeFile(corruptMarker, 'stale version directory');
+
+  const installed = await updateSstapRuleLibrary(root, {
+    sourceCommit: { sha },
+    archiveBuffer: makeArchive(),
+  });
+
+  assert.equal(installed.installed, true);
+  assert.equal(installed.revision, sha);
+  assert.equal(installed.ruleCount, 13);
+  await assert.rejects(fs.access(corruptMarker), { code: 'ENOENT' });
+  const manifest = JSON.parse(await fs.readFile(path.join(corruptDirectory, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.version, sha);
+  assert.equal(manifest.rules.length, 13);
+  for (const item of manifest.rules) {
+    assert.match(item.outputFile, /^rules\\/sstap-[a-f0-9]{16}\\.json$/);
+    await fs.access(path.join(corruptDirectory, item.outputFile));
+  }
+  const current = await getSstapRuleLibrary(root);
+  assert.equal(current.revision, sha);
+  assert.equal(current.ruleCount, 13);
 });
