@@ -84,6 +84,7 @@ test('publishes local TUN lifecycle overrides instead of stale Agent status', as
   const { root, fake, controller } = await makeController({ onEvent: (status) => events.push(status) });
   t.after(async () => {
     controller._stopHeartbeat(controller.session);
+    await controller._stopTrafficMonitor(controller.session, { pollFinal: false }).catch(() => {});
     fake.clear();
     await fs.rm(root, { recursive: true, force: true });
   });
