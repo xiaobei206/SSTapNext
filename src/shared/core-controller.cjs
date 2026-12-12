@@ -277,7 +277,7 @@ class CoreController {
       } else if (session.stopping) {
         session.status = 'disconnected';
       }
-      await this._stopTrafficMonitor(session).catch(() => {});
+      await this._stopTrafficMonitor(session, { pollFinal: false }).catch(() => {});
       await fs.rm(configPath, { force: true }).catch(() => {});
       if (this.session === session) this._emit();
     });
@@ -292,12 +292,13 @@ class CoreController {
       return this.getStatus();
     } catch (error) {
       session.lastError = String(error.message || error);
-      await this._stopTrafficMonitor(session).catch(() => {});
+      await this._stopTrafficMonitor(session, { pollFinal: false }).catch(() => {});
       session.stopping = true;
       try { child.kill('SIGTERM'); } catch { /* Process may have exited. */ }
       await Promise.race([session.exitPromise, delay(4000)]);
       if (session.exitCode === null) {
         try { child.kill('SIGKILL'); } catch { /* Process may have exited. */ }
+        await Promise.race([session.exitPromise, delay(2000)]);
       }
       await fs.rm(configPath, { force: true }).catch(() => {});
       if (this.session === session) this.session = null;
@@ -326,11 +327,11 @@ class CoreController {
     }
   }
 
-  async _stopTrafficMonitor(session) {
+  async _stopTrafficMonitor(session, options = { pollFinal: true }) {
     const monitor = session?.trafficMonitor;
     if (!monitor) return;
     session.trafficMonitor = null;
-    await monitor.stop({ pollFinal: true });
+    await monitor.stop(options);
   }
 
   async _waitForProxy(session, timeoutMs) {
