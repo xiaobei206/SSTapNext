@@ -97,8 +97,8 @@ function extractSstapZip(archive) {
     if (ruleMatch) {
       const relative = ruleMatch[1];
       if (relative.includes('\\') || relative.split('/').some((part) => !part || part === '..')) throw new Error('规则文件路径异常');
-      const key = \`rules/\${relative}\`;
-      if (extracted.has(key)) throw new Error(\`ZIP 包含重复规则条目：\${key}\`);
+      const key = `rules/${relative}`;
+      if (extracted.has(key)) throw new Error(`ZIP 包含重复规则条目：${key}`);
       extracted.set(key, output);
     } else if (isLicense) {
       if (extracted.has('LICENSE')) throw new Error('ZIP 包含重复 LICENSE 条目');
@@ -293,7 +293,7 @@ async function updateSstapRuleLibrary(userDataPath, options = {}) {
           await fs.rename(stage, finalDirectory);
         }
       }
-      const tempPointer = \`\${paths.pointer}.\${crypto.randomUUID()}.tmp\`;
+      const tempPointer = `${paths.pointer}.${crypto.randomUUID()}.tmp`;
       try {
         await fs.writeFile(tempPointer, JSON.stringify({ version: revision, updatedAt: manifest.updatedAt }));
         await fs.rename(tempPointer, paths.pointer);
