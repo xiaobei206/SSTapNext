@@ -35,6 +35,7 @@ let ruleLibraryUpdating = false;
 let mainWindow;
 let stateCache;
 let saveQueue = Promise.resolve();
+let pendingSaves = 0;
 let mutationQueue = Promise.resolve();
 let coreController;
 let tunController;
@@ -346,7 +347,8 @@ async function renameWithRetry(source, target) {
 }
 
 async function persistState() {
-  saveQueue = saveQueue.catch(() => {}).then(async () => {
+  pendingSaves += 1;
+  const queuedSave = saveQueue.catch(() => {}).then(async () => {
     const state = await loadState();
     const trafficRevisionAtSnapshot = trafficRevision;
     if (!safeStorage.isEncryptionAvailable()) {
@@ -377,6 +379,9 @@ async function persistState() {
     } finally {
       await fs.unlink(temp).catch(() => {});
     }
+  });
+  saveQueue = queuedSave.finally(() => {
+    pendingSaves = Math.max(0, pendingSaves - 1);
   });
   return saveQueue;
 }
@@ -590,6 +595,9 @@ function assertNodeNotActive(nodeId) {
 }
 
 async function removeSubscription(id) {
+  if (speedTestRunning || batchNodeTester?.isRunning) {
+    throw new Error('测速正在运行，请等待或取消测速，再删除订阅。');
+  }
   const state = await loadState();
   const index = state.subscriptions.findIndex((item) => item.id === id);
   if (index < 0) throw new Error('找不到该订阅');
@@ -852,7 +860,6 @@ ipcMain.handle('sstap:tun-connect', async (event, nodeId) => {
   if (ruleLibraryUpdating) throw new Error('SSTap 规则库已开始更新，请稍后再启动系统 TUN。');
   const latestLocalStatus = getCoreController().getStatus();
   if (['connected', 'starting', 'stopping'].includes(latestLocalStatus.status)) throw new Error('本地代理核心正在运行，请先断开再启动 TUN。');
-  if (ruleLibraryUpdating) throw new Error('SSTap 规则库已开始更新，请稍后再启动系统 TUN。');
   const node = state.nodes.find((item) => item.id === String(nodeId || ''));
   if (!node) throw new Error('找不到所选节点，请重新选择。');
   // connect() sets its in-flight start lock synchronously before yielding, so an
@@ -997,7 +1004,7 @@ app.on('before-quit', (event) => {
   const tunStatus = tunController?.getStatus();
   const localNeedsStop = localStatus && ['connected', 'starting', 'stopping'].includes(localStatus.status);
   const tunNeedsStop = tunStatus && !['disconnected', 'stopped', 'stopped_with_warning'].includes(tunStatus.status);
-  if (localNeedsStop || tunNeedsStop || batchNeedsStop || trafficDirty || trafficPersistTimer || saveQueue) {
+  if (localNeedsStop || tunNeedsStop || batchNeedsStop || trafficDirty || trafficPersistTimer || pendingSaves > 0) {
     event.preventDefault();
     quitAfterCoreStop = true;
     Promise.allSettled([
