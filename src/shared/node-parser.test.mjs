@@ -40,6 +40,17 @@ test('preserves colon-separated Hysteria2 and Trojan credentials', () => {
   assert.equal(trojan.nodes[0].password, 'user:secret');
 });
 
+
+test('preserves a leading colon in Trojan and Hysteria2 passwords', () => {
+  const hy = parseShareText('hy2://:secret@hy.example.com:443#HY2LeadingColon');
+  assert.equal(hy.errors.length, 0);
+  assert.equal(hy.nodes[0].password, ':secret');
+
+  const trojan = parseShareText('trojan://:secret@tr.example.com:443#TRLeadingColon');
+  assert.equal(trojan.errors.length, 0);
+  assert.equal(trojan.nodes[0].password, ':secret');
+});
+
 test('rejects legacy Shadowsocks links that contain an unsupported plugin parameter', () => {
   const legacy = b64('aes-128-gcm:secret@ss.example.com:8388');
   const result = parseShareText(`ss://${legacy}?plugin=obfs-local%3Bobfs%3Dhttp#LegacyPlugin`);
