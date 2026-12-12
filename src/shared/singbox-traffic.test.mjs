@@ -126,6 +126,28 @@ test('concurrent stop calls emit only one final event', async () => {
   assert.equal(events.filter((event) => event.final).length, 1);
 });
 
+
+test('does not publish a late successful sample after stop when fetch ignores AbortSignal', async () => {
+  let releaseFetch;
+  const events = [];
+  const monitor = new TrafficMonitor({
+    endpoint,
+    fetchImpl: async () => {
+      await new Promise((resolve) => { releaseFetch = resolve; });
+      return response({ uploadTotal: 100, downloadTotal: 200 });
+    },
+    onSample: (sample) => events.push(sample),
+  });
+
+  const polling = monitor.pollNow();
+  while (!releaseFetch) await new Promise((resolve) => setImmediate(resolve));
+  const stopping = monitor.stop({ pollFinal: false });
+  releaseFetch();
+  await Promise.all([polling, stopping]);
+  assert.equal(events.filter((sample) => !sample.final).length, 0);
+  assert.equal(events.filter((sample) => sample.final).length, 1);
+});
+
 test('API failures emit unavailable without losing the last accumulated values', async () => {
   let call = 0;
   const events = [];
