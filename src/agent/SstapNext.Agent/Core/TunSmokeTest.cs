@@ -350,6 +350,7 @@ internal static class TunSmokeTest
                 try { await child.StopGracefullyAsync(TimeSpan.FromSeconds(10)); } catch { }
                 child.Dispose();
             }
+            try { await WaitForAdapterRemovalAsync(TimeSpan.FromSeconds(10), DiagnosticIp); } catch { }
             try { File.Delete(configPath); } catch { }
         }
     }
