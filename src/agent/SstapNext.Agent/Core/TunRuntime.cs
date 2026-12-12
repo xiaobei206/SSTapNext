@@ -278,12 +278,24 @@ internal static class TunRuntime
             {
                 if (File.Exists(session.StopPath))
                 {
-                    var token = (await File.ReadAllTextAsync(session.StopPath)).Trim();
-                    if (StringComparer.Ordinal.Equals(token, session.SessionId)) break;
+                    try
+                    {
+                        var token = (await File.ReadAllTextAsync(session.StopPath)).Trim();
+                        if (StringComparer.Ordinal.Equals(token, session.SessionId)) break;
+                    }
+                    catch (IOException)
+                    {
+                        // The desktop may be atomically replacing stop.signal; retry next poll.
+                    }
                 }
 
+                if (!File.Exists(session.HeartbeatPath))
+                {
+                    lastError = "桌面端心跳文件缺失；Agent 已触发安全断开。";
+                    break;
+                }
                 var heartbeatAge = DateTime.UtcNow - File.GetLastWriteTimeUtc(session.HeartbeatPath);
-                if (!File.Exists(session.HeartbeatPath) || heartbeatAge > HeartbeatTimeout)
+                if (heartbeatAge > HeartbeatTimeout)
                 {
                     lastError = $"桌面端心跳中断（{heartbeatAge.TotalSeconds:0} 秒）；Agent 已触发安全断开。";
                     break;
@@ -434,10 +446,31 @@ internal static class TunRuntime
             throw new InvalidDataException("TUN 配置文件校验失败，可能在 UAC 授权期间被修改。");
     }
 
+    private static void EnsureNoDuplicateProperties(JsonElement element, string context)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var property in element.EnumerateObject())
+            {
+                if (!seen.Add(property.Name))
+                    throw new InvalidDataException($"TUN {context} 包含重复字段：{property.Name}");
+                EnsureNoDuplicateProperties(property.Value, context + "." + property.Name);
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+        {
+            var index = 0;
+            foreach (var item in element.EnumerateArray())
+                EnsureNoDuplicateProperties(item, context + "[" + index++ + "]");
+        }
+    }
+
     private static void ValidateRestrictedTunConfig(SessionDocument session)
     {
         using var document = JsonDocument.Parse(File.ReadAllText(session.ConfigPath));
         var root = document.RootElement;
+        EnsureNoDuplicateProperties(root, "根配置");
         // Endpoints remain categorically forbidden in the elevated TUN process.
         // The statistics API is permitted only in the narrow loopback-only shape
         // validated below; do not remove or broaden this Agent security boundary.
@@ -489,6 +522,16 @@ internal static class TunRuntime
             || GetString(route, "default_domain_resolver") != "dns-bootstrap"
             || !GetBoolean(route, "auto_detect_interface"))
             throw new InvalidDataException("TUN route 缺少防止代理回环的物理接口自动检测、固定引导 DNS 或默认代理路由。");
+        var sessionDirectory = Path.GetDirectoryName(Path.GetFullPath(session.ConfigPath))!;
+        var runtimeDirectory = Path.GetDirectoryName(sessionDirectory)!;
+        var userDataDirectory = Path.GetDirectoryName(runtimeDirectory)
+            ?? throw new InvalidDataException("无法定位应用数据目录。");
+        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var appDataRoot = IsInside(appData, sessionDirectory) ? appData : localAppData;
+        if (route.TryGetProperty("rule_set", out var ruleSets))
+            ValidateRestrictedRuleSets(ruleSets, session.Mode, userDataDirectory, appDataRoot);
+
         if (route.TryGetProperty("rules", out var routeRules) && routeRules.ValueKind == JsonValueKind.Array)
         {
             foreach (var rule in routeRules.EnumerateArray())
@@ -501,6 +544,18 @@ internal static class TunRuntime
         if (!root.TryGetProperty("dns", out var dns) || GetString(dns, "final") != "dns-remote"
             || !dns.TryGetProperty("servers", out var dnsServers) || dnsServers.ValueKind != JsonValueKind.Array)
             throw new InvalidDataException("TUN DNS 配置缺少固定的远端 DNS fallback。");
+        var dnsTags = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var server in dnsServers.EnumerateArray())
+        {
+            var tag = GetString(server, "tag") ?? string.Empty;
+            if (!dnsTags.Add(tag)) throw new InvalidDataException($"TUN DNS 包含重复 server tag：{tag}");
+            if (tag is not ("dns-bootstrap" or "dns-remote" or "dns-cn"))
+                throw new InvalidDataException($"TUN DNS 包含不允许的服务器：{tag}");
+            if (tag == "dns-cn" && (GetString(server, "type") != "udp" || GetString(server, "server") != "223.5.5.5"))
+                throw new InvalidDataException("TUN 大陆 DNS 配置不符合受限值。");
+        }
+        if (dnsTags.Count != 3 || !dnsTags.Contains("dns-bootstrap") || !dnsTags.Contains("dns-remote") || !dnsTags.Contains("dns-cn"))
+            throw new InvalidDataException("TUN DNS 必须且只能包含固定的 bootstrap、remote 与 cn 服务器。");
         var bootstrapDns = dnsServers.EnumerateArray().FirstOrDefault(item => GetString(item, "tag") == "dns-bootstrap");
         var remoteDns = dnsServers.EnumerateArray().FirstOrDefault(item => GetString(item, "tag") == "dns-remote");
         if (bootstrapDns.ValueKind != JsonValueKind.Object || GetString(bootstrapDns, "type") != "udp"
@@ -528,6 +583,59 @@ internal static class TunRuntime
         }
     }
 
+    private static void ValidateRestrictedRuleSets(JsonElement ruleSets, string mode, string userDataDirectory, string appDataRoot)
+    {
+        if (ruleSets.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("TUN route.rule_set 必须是数组。");
+
+        var versionsRoot = Path.GetFullPath(Path.Combine(userDataDirectory, "rules", "sstap-rule-library", "versions"));
+        var allowedRemoteUrls = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["geosite-cn"] = "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/cn.srs",
+            ["geoip-cn"] = "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/cn.srs",
+        };
+        var seenTags = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in ruleSets.EnumerateArray())
+        {
+            var type = GetString(item, "type");
+            var tag = GetString(item, "tag") ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(tag) || !seenTags.Add(tag))
+                throw new InvalidDataException("TUN rule_set 包含空或重复的 tag。");
+
+            if (type == "local")
+            {
+                if (GetString(item, "format") != "source"
+                    || !System.Text.RegularExpressions.Regex.IsMatch(tag, "^sstap_[a-f0-9]{16}$", System.Text.RegularExpressions.RegexOptions.CultureInvariant))
+                    throw new InvalidDataException($"TUN 本地规则集格式或标签无效：{tag}");
+                var rulePath = GetString(item, "path");
+                if (string.IsNullOrWhiteSpace(rulePath) || !Path.IsPathFullyQualified(rulePath))
+                    throw new InvalidDataException("TUN 本地规则集路径无效。");
+                var fullRulePath = Path.GetFullPath(rulePath);
+                if (!IsInside(versionsRoot, fullRulePath))
+                    throw new InvalidDataException("TUN 本地规则集必须位于应用数据目录的规则库内。");
+                var relative = Path.GetRelativePath(versionsRoot, fullRulePath).Replace('\\', '/');
+                if (!System.Text.RegularExpressions.Regex.IsMatch(relative, @"^[a-f0-9]{40}/rules/sstap-[a-f0-9]{16}\.json$", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                    throw new InvalidDataException("TUN 本地规则集文件路径不符合版本目录结构。");
+                EnsureNoReparsePoints(appDataRoot, fullRulePath);
+                if (!File.Exists(fullRulePath))
+                    throw new FileNotFoundException("TUN 本地规则集文件不存在。", fullRulePath);
+            }
+            else if (type == "remote")
+            {
+                if (mode != "bypass-cn"
+                    || !allowedRemoteUrls.TryGetValue(tag, out var expectedUrl)
+                    || GetString(item, "format") != "binary"
+                    || !StringComparer.Ordinal.Equals(GetString(item, "url"), expectedUrl)
+                    || GetString(item, "http_client") != "ruleset-download")
+                    throw new InvalidDataException($"TUN 远程规则集不在白名单内：{tag}");
+            }
+            else
+            {
+                throw new InvalidDataException($"TUN 不允许的 rule_set 类型：{type}");
+            }
+        }
+    }
+
     private static void ValidateRestrictedClashApi(JsonElement clashApi)
     {
         if (clashApi.ValueKind != JsonValueKind.Object)
@@ -551,7 +659,7 @@ internal static class TunRuntime
         var endpoint = endpointElement.GetString() ?? string.Empty;
         var endpointMatch = System.Text.RegularExpressions.Regex.Match(
             endpoint,
-            @"^127\.0\.0\.1:([0-9]{1,5})$",
+            @"^127\.0\.0\.1:([1-9][0-9]{0,4})$",
             System.Text.RegularExpressions.RegexOptions.CultureInvariant);
         if (!endpointMatch.Success
             || !int.TryParse(endpointMatch.Groups[1].Value, System.Globalization.NumberStyles.None,
