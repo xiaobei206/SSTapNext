@@ -515,7 +515,7 @@ test('recovers a verified dead-core running orphan when no related adapters rema
   t.after(async () => { fake.clear(); await fs.rm(root, { recursive: true, force: true }); });
 
   const staleId = '1'.repeat(32);
-  const staleDirectory = path.join(root, 'runtime', \`tun-\${staleId}\`);
+  const staleDirectory = path.join(root, 'runtime', `tun-${staleId}`);
   await fs.mkdir(staleDirectory, { recursive: true });
   await fs.writeFile(path.join(staleDirectory, 'session.json'), JSON.stringify({
     sessionId: staleId, interfaceName: 'SSTap Next', mode: 'global',
@@ -539,7 +539,7 @@ test('falls back to stop.signal when orphan inspection throws because the old Ag
   t.after(async () => { fake.clear(); await fs.rm(root, { recursive: true, force: true }); });
 
   const staleId = '2'.repeat(32);
-  const staleDirectory = path.join(root, 'runtime', \`tun-\${staleId}\`);
+  const staleDirectory = path.join(root, 'runtime', `tun-${staleId}`);
   await fs.mkdir(staleDirectory, { recursive: true });
   await fs.writeFile(path.join(staleDirectory, 'session.json'), JSON.stringify({
     sessionId: staleId, interfaceName: 'SSTap Next', mode: 'global',
