@@ -30,18 +30,29 @@ function assertNotAborted(signal) {
 
 function parseIcmpOutput(stdout, stderr, sent = 3) {
   const output = String(stdout || '') + '\n' + String(stderr || '');
-  // Chinese labels can be garbled when Windows OEM output is decoded as UTF-8; match only ASCII RTT delimiters and unit.
-  const times = [...output.matchAll(/[=<]\s*(\d+(?:\.\d+)?)\s*ms/gi)].map((match) => Number(match[1]));
-  const lossMatches = [...output.matchAll(/(\d{1,3})\s*%\s*(?:loss|丢失)/gi)];
-  const lossPercent = lossMatches.length
-    ? Math.min(100, Number(lossMatches[lossMatches.length - 1][1]))
-    : Math.max(0, Math.min(100, Math.round((1 - times.length / sent) * 100)));
-  const received = Math.max(0, Math.min(sent, times.length));
   if (/could not find host|找不到主机|unknown host|name or service not known|temporary failure in name resolution/i.test(output)) {
-    return { status: 'error', averageMs: null, lossPercent: 100, sent, received, message: '域名解析失败' };
+    return { status: 'error', averageMs: null, lossPercent: 100, sent, received: 0, message: '域名解析失败' };
   }
+  // Parse one reply per line. Windows summary lines contain multiple RTT values and
+  // must not inflate received count or average, even when localized labels are garbled.
+  const times = [];
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /(?:minimum|maximum|average|最短|最长|平均)/i.test(line)) continue;
+    const matches = [...line.matchAll(/[=<]\s*(\d+(?:\.\d+)?)\s*ms\b/gi)];
+    if (matches.length !== 1) continue;
+    times.push(Number(matches[0][1]));
+    if (times.length >= sent) break;
+  }
+  const explicitLoss = [...output.matchAll(/(\d{1,3})\s*%\s*(?:packet\s+)?(?:loss|丢失)/gi)];
+  const parenthesizedLoss = [...output.matchAll(/\(\s*(\d{1,3})\s*%/g)];
+  const lossMatch = explicitLoss.at(-1) || parenthesizedLoss.at(-1);
+  const received = Math.max(0, Math.min(sent, times.length));
+  const lossPercent = lossMatch
+    ? Math.min(100, Number(lossMatch[1]))
+    : Math.max(0, Math.min(100, Math.round((1 - received / sent) * 100)));
   if (received === 0) {
-    return { status: 'timeout', averageMs: null, lossPercent: 100, sent, received, message: '超时或服务器屏蔽 ICMP' };
+    return { status: 'timeout', averageMs: null, lossPercent: 100, sent, received: 0, message: '超时或服务器屏蔽 ICMP' };
   }
   return {
     status: 'ok',
@@ -52,7 +63,6 @@ function parseIcmpOutput(stdout, stderr, sent = 3) {
     message: lossPercent > 0 ? '存在丢包' : null,
   };
 }
-
 function runIcmpPing(host, options = {}) {
   const count = Math.max(1, Math.min(5, Number(options.count) || 3));
   const timeoutMs = Math.max(250, Math.min(5000, Number(options.timeoutMs) || 1200));
@@ -277,6 +287,7 @@ class BatchNodeTester {
       throw new Error('批量检测节点数量必须在 1 至 ' + MAX_NODE_COUNT + ' 个之间。');
     }
     const concurrency = Number(options.concurrency || 4);
+    if (![1, 2, 4, 8, 16, 32].includes(concurrency)) throw new Error('批量测速并发节点数只允许 1、2、4、8、16 或 32');
     const requestedThreads = Number(options.downloadThreads || 1);
     if (!ALLOWED_DOWNLOAD_THREADS.includes(requestedThreads)) throw new Error('单节点下载线程只允许 1、2、4、8、16 或 32');
     const totalBytes = Number(options.totalBytes);
@@ -537,6 +548,9 @@ class BatchNodeTester {
         threads: download.threads,
         statusCode: download.statusCode,
       };
+      if (base.proxyLatency.status !== 'ok' && Number.isFinite(download.latencyMs)) {
+        base.proxyLatency = { status: 'ok', latencyMs: Math.round(download.latencyMs), statusCode: download.statusCode };
+      }
     } catch (error) {
       if (context.signal.aborted) throw abortError();
       base.download = {
