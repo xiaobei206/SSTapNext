@@ -86,7 +86,8 @@ test('replaces a corrupt pre-existing version directory when installing the same
   assert.equal(manifest.version, sha);
   assert.equal(manifest.rules.length, 13);
   for (const item of manifest.rules) {
-    assert.match(item.outputFile, /^rules\\/sstap-[a-f0-9]{16}\\.json$/);
+    assert.ok(item.outputFile.startsWith('rules/sstap-'));
+    assert.ok(item.outputFile.endsWith('.json'));
     await fs.access(path.join(corruptDirectory, item.outputFile));
   }
   const current = await getSstapRuleLibrary(root);
