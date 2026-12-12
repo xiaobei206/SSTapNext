@@ -13,6 +13,18 @@ const MAX_EXTRACTED_BYTES = 40 * 1024 * 1024;
 const MAX_RULE_FILES = 240;
 let updatePromise = null;
 
+async function renameWithRetry(source, target) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      await fs.rename(source, target);
+      return;
+    } catch (error) {
+      if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code) || attempt === 4) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 50 * (attempt + 1)));
+    }
+  }
+}
+
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let n = 0; n < 256; n += 1) {
@@ -50,6 +62,7 @@ function extractSstapZip(archive) {
   }
   if (entryCount > 2000 || centralOffset + centralSize > eocd) throw new Error('ZIP 中央目录超出安全范围');
   const extracted = new Map();
+  const seenLower = new Set();
   let cursor = centralOffset;
   let totalSize = 0;
   for (let index = 0; index < entryCount; index += 1) {
@@ -98,10 +111,13 @@ function extractSstapZip(archive) {
       const relative = ruleMatch[1];
       if (relative.includes('\\') || relative.split('/').some((part) => !part || part === '..')) throw new Error('规则文件路径异常');
       const key = `rules/${relative}`;
-      if (extracted.has(key)) throw new Error(`ZIP 包含重复规则条目：${key}`);
+      const normalizedKey = key.toLowerCase();
+      if (seenLower.has(normalizedKey)) throw new Error(`ZIP 包含重复规则条目（Windows 大小写冲突）：${key}`);
+      seenLower.add(normalizedKey);
       extracted.set(key, output);
     } else if (isLicense) {
-      if (extracted.has('LICENSE')) throw new Error('ZIP 包含重复 LICENSE 条目');
+      if (seenLower.has('license')) throw new Error('ZIP 包含重复 LICENSE 条目');
+      seenLower.add('license');
       extracted.set('LICENSE', output);
     }
   }
@@ -272,9 +288,9 @@ async function updateSstapRuleLibrary(userDataPath, options = {}) {
       };
       await fs.writeFile(path.join(stage, 'manifest.json'), JSON.stringify(manifest, null, 2));
       if (options.validateManifest) await options.validateManifest(manifest, stage);
-      try { await fs.rename(stage, finalDirectory); }
+      try { await renameWithRetry(stage, finalDirectory); }
       catch (error) {
-        if (!['EEXIST', 'ENOTEMPTY', 'EPERM'].includes(error?.code)) throw error;
+        if (!['EEXIST', 'ENOTEMPTY'].includes(error?.code)) throw error;
         let existingValid = false;
         try {
           const existing = JSON.parse(await fs.readFile(path.join(finalDirectory, 'manifest.json'), 'utf8'));
@@ -290,13 +306,13 @@ async function updateSstapRuleLibrary(userDataPath, options = {}) {
           await fs.rm(stage, { recursive: true, force: true });
         } else {
           await fs.rm(finalDirectory, { recursive: true, force: true });
-          await fs.rename(stage, finalDirectory);
+          await renameWithRetry(stage, finalDirectory);
         }
       }
       const tempPointer = `${paths.pointer}.${crypto.randomUUID()}.tmp`;
       try {
         await fs.writeFile(tempPointer, JSON.stringify({ version: revision, updatedAt: manifest.updatedAt }));
-        await fs.rename(tempPointer, paths.pointer);
+        await renameWithRetry(tempPointer, paths.pointer);
       } finally {
         await fs.rm(tempPointer, { force: true }).catch(() => {});
       }
