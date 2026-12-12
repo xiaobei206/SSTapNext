@@ -5,6 +5,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+$AppVersion = (Get-Content -LiteralPath (Join-Path $RepoRoot 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
+$FetcherUserAgent = "SSTapNext-DependencyFetcher/$AppVersion"
 $RuntimeDir = Join-Path $RepoRoot 'runtime\sing-box'
 $TempDir = Join-Path $env:TEMP ("SSTapNext-sing-box-" + [guid]::NewGuid().ToString('N'))
 $AssetName = "sing-box-$Version-windows-amd64.zip"
@@ -17,7 +19,7 @@ New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
 
 try {
     Write-Host "查询 sing-box v$Version 官方发布信息..." -ForegroundColor Cyan
-    $release = Invoke-RestMethod -Uri $ApiUrl -Headers @{ 'User-Agent' = 'SSTapNext-DependencyFetcher/0.3.7'; 'Accept' = 'application/vnd.github+json' }
+    $release = Invoke-RestMethod -Uri $ApiUrl -Headers @{ 'User-Agent' = $FetcherUserAgent; 'Accept' = 'application/vnd.github+json' }
     if ($release.tag_name -ne "v$Version" -or $release.prerelease -or $release.draft) {
         throw '目标发布不是匹配的正式稳定版本，已停止下载。'
     }
@@ -34,7 +36,7 @@ try {
     $zipPath = Join-Path $TempDir $AssetName
 
     Write-Host "下载 $AssetName ..." -ForegroundColor Cyan
-    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -Headers @{ 'User-Agent' = 'SSTapNext-DependencyFetcher/0.3.7' }
+    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -Headers @{ 'User-Agent' = $FetcherUserAgent }
 
     $actualHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actualHash -ne $expectedHash) {
