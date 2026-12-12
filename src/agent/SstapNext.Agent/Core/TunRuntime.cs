@@ -490,12 +490,13 @@ internal static class TunRuntime
         if (root.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException("TUN 根配置必须是 JSON 对象。");
         EnsureNoDuplicateProperties(root, "根配置");
-        EnsureAllowedProperties(root, "根配置", "log", "dns", "inbounds", "outbounds", "route", "experimental", "http_clients");
 
-        // Reject the forbidden key with a case-insensitive diagnostic as a second
-        // guard. The exact root allowlist above also rejects every other unknown block.
+        // Give the forbidden privileged-only block a deterministic rejection before
+        // the generic root allowlist reports an ordinary unknown property.
         if (root.EnumerateObject().Any(property => StringComparer.OrdinalIgnoreCase.Equals(property.Name, "endpoints")))
             throw new InvalidDataException("TUN 配置不允许使用根级 endpoints。");
+
+        EnsureAllowedProperties(root, "根配置", "log", "dns", "inbounds", "outbounds", "route", "experimental", "http_clients");
 
         if (root.TryGetProperty("http_clients", out var httpClients))
             ValidateRestrictedHttpClients(httpClients, session.Mode);
@@ -618,9 +619,13 @@ internal static class TunRuntime
             throw new InvalidDataException("sing-box 日志必须写入当前会话目录。");
 
         if (!root.TryGetProperty("experimental", out var experimentalConfig)
-            || experimentalConfig.ValueKind != JsonValueKind.Object
-            || !experimentalConfig.TryGetProperty("cache_file", out var cache)
-            || !GetBoolean(cache, "enabled")
+            || experimentalConfig.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("sing-box experimental 配置必须是对象。");
+        if (!experimentalConfig.TryGetProperty("cache_file", out var cache)
+            || cache.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("sing-box cache_file 配置必须是对象。");
+        EnsureAllowedProperties(cache, "cache_file", "enabled", "path", "store_dns");
+        if (!GetBoolean(cache, "enabled")
             || !StringComparer.OrdinalIgnoreCase.Equals(GetString(cache, "path"), session.CachePath))
             throw new InvalidDataException("sing-box 缓存必须限制在当前用户应用数据目录。");
 
