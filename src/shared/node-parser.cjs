@@ -103,7 +103,9 @@ function parseHysteria2(line) {
   if (q.has('pinSHA256')) throw new Error('当前客户端尚未实现 Hysteria2 pinSHA256 证书指纹导入；为避免降低证书校验，暂不导入该节点');
   if (q.has('ech')) throw new Error('当前版本尚未实现 Hysteria2 ECH 参数导入');
   if (q.has('mport')) throw new Error('当前版本尚未实现 Hysteria2 端口跳跃参数导入');
-  const password = decodePart(url.username || url.password);
+  const password = url.username && url.password
+    ? `${decodePart(url.username)}:${decodePart(url.password)}`
+    : decodePart(url.username || url.password);
   if (!password) throw new Error('Hysteria2 缺少密码');
   const node = {
     id: crypto.randomUUID(),
@@ -161,6 +163,12 @@ function parseShadowsocks(line) {
     }
   } else {
     // Legacy SIP002 form: ss://base64(method:password@host:port)#name
+    // Do not silently ignore plugin options on the Base64 authority form.
+    if (queryIndex >= 0 && (hashIndex < 0 || queryIndex < hashIndex)) {
+      const queryEnd = hashIndex >= 0 ? hashIndex : afterScheme.length;
+      const params = new URLSearchParams(afterScheme.slice(queryIndex + 1, queryEnd));
+      if (params.has('plugin')) throw new Error('当前版本不支持带 SIP002 plugin 参数的 Shadowsocks 链接');
+    }
     const decoded = decodeBase64Text(authorityPart);
     if (!decoded) throw new Error('Shadowsocks 链接无法解码');
     const match = decoded.match(/^([^:]+):(.+)@((?:\[[^\]]+\])|(?:[^:]+)):(\d+)$/);
@@ -233,7 +241,9 @@ function parseTrojan(line) {
     type: 'trojan',
     name: getDisplayName(url, 'Trojan'),
     ...endpoint,
-    password: decodePart(url.username),
+    password: url.username && url.password
+      ? `${decodePart(url.username)}:${decodePart(url.password)}`
+      : decodePart(url.username || url.password),
     tls: { enabled: true, server_name: serverName, ...(boolQuery(q.get('allowInsecure') || q.get('insecure')) ? { insecure: true } : {}) },
   };
   if (q.get('fp')) node.tls.utls = { enabled: true, fingerprint: q.get('fp') };
