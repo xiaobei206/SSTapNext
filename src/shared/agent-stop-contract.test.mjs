@@ -73,7 +73,11 @@ test('legacy adapter absence requires complete interface enumeration and a stopp
 test('elevated TUN config uses case-insensitive duplicate checks and strict root/http/rule-set allowlists', () => {
   assert.match(runtimeSource, /new HashSet<string>\(StringComparer\.OrdinalIgnoreCase\)/);
   assert.match(runtimeSource, /EnsureAllowedProperties\(root, "根配置"/);
-  assert.match(runtimeSource, /EnsureAllowedProperties\(root, "根配置"/);
+  const endpointsGuardIndex = runtimeSource.indexOf('Equals(property.Name, "endpoints")');
+  const rootAllowlistIndex = runtimeSource.indexOf('EnsureAllowedProperties(root, "根配置"');
+  assert.ok(endpointsGuardIndex >= 0 && rootAllowlistIndex > endpointsGuardIndex,
+    "the explicit endpoints rejection must run before the generic root allowlist");
+  assert.match(runtimeSource, /EnsureAllowedProperties\(cache, "cache_file", "enabled", "path", "store_dns"\)/);
   assert.match(runtimeSource, /ValidateRestrictedHttpClients/);
   assert.match(runtimeSource, /http_clients\]?[\s\S]*ruleset-download/);
   assert.match(runtimeSource, /EnsureAllowedProperties\(item, "本地规则集"/);
