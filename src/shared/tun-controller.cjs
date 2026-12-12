@@ -307,11 +307,11 @@ class TunController {
     }
   }
 
-  async _stopTrafficMonitor(session) {
+  async _stopTrafficMonitor(session, options = {}) {
     const monitor = session?.trafficMonitor;
     if (!monitor) return;
     session.trafficMonitor = null;
-    await monitor.stop({ pollFinal: true });
+    await monitor.stop({ pollFinal: options.pollFinal !== false });
   }
 
   async connect(node, settings = {}) {
@@ -786,8 +786,8 @@ class TunController {
           throw new Error(`${status.lastError || 'TUN 清理失败'}；请不要再次启动系统代理。`);
         }
         if (status?.status === 'error') {
-          this._publish({ ...status, connected: false, nodeId: session.node.id, nodeName: session.node.name, mode: session.mode, logPath: session.logPath });
           this.session = null;
+          this._publish({ ...status, connected: false, nodeId: session.node.id, nodeName: session.node.name, mode: session.mode, logPath: session.logPath });
           throw new Error(status.lastError || 'Agent 报告 TUN 退出异常，请检查日志。');
         }
       }
