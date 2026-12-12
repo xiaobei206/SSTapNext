@@ -73,7 +73,7 @@ test('legacy adapter absence requires complete interface enumeration and a stopp
 test('elevated TUN config uses case-insensitive duplicate checks and strict root/http/rule-set allowlists', () => {
   assert.match(runtimeSource, /new HashSet<string>\(StringComparer\.OrdinalIgnoreCase\)/);
   assert.match(runtimeSource, /EnsureAllowedProperties\(root, "根配置"/);
-  assert.match(runtimeSource, /TUN 根配置不允许字段/);
+  assert.match(runtimeSource, /TUN 根配置\s+不允许字段/);
   assert.match(runtimeSource, /ValidateRestrictedHttpClients/);
   assert.match(runtimeSource, /http_clients\]?[\s\S]*ruleset-download/);
   assert.match(runtimeSource, /TUN 本地规则集不允许字段/);
