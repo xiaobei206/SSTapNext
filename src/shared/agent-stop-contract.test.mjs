@@ -68,3 +68,22 @@ test('legacy adapter absence requires complete interface enumeration and a stopp
   assert.match(runtimeSource, /relatedAdapters/);
   assert.match(runtimeSource, /processCheckComplete = process\.CheckComplete/);
 });
+
+
+test('elevated TUN config uses case-insensitive duplicate checks and strict root/http/rule-set allowlists', () => {
+  assert.match(runtimeSource, /new HashSet<string>\(StringComparer\.OrdinalIgnoreCase\)/);
+  assert.match(runtimeSource, /EnsureAllowedProperties\(root, "根配置"/);
+  assert.match(runtimeSource, /TUN 根配置不允许字段/);
+  assert.match(runtimeSource, /ValidateRestrictedHttpClients/);
+  assert.match(runtimeSource, /http_clients\]?[\s\S]*ruleset-download/);
+  assert.match(runtimeSource, /TUN 本地规则集不允许字段/);
+  assert.match(runtimeSource, /TUN 远程规则集不允许字段/);
+  assert.match(runtimeSource, /Path\.GetDirectoryName\(Path\.GetFullPath\(candidate\)\)/);
+  assert.match(runtimeSource, /Guid\.NewGuid\(\):N/);
+  assert.match(runtimeSource, /File\.Move\(temp, session\.StatusPath, true\)/);
+});
+
+test('normal and full diagnostic finally blocks both verify their own adapter address', () => {
+  assert.match(agentSource, /WaitForAdapterRemovalAsync\(TimeSpan\.FromSeconds\(10\), DiagnosticIp\)/);
+  assert.match(agentSource, /WaitForAdapterRemovalAsync\(TimeSpan\.FromSeconds\(10\), FullDiagnosticIp\)/);
+});
