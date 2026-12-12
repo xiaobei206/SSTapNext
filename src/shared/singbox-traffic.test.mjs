@@ -112,6 +112,20 @@ test('counter rollback creates a new baseline without adding negative traffic', 
   await monitor.stop({ pollFinal: false });
 });
 
+test('concurrent stop calls emit only one final event', async () => {
+  const events = [];
+  const monitor = new TrafficMonitor({
+    endpoint,
+    fetchImpl: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      return response({ uploadTotal: 10, downloadTotal: 20 });
+    },
+    onSample: (sample) => events.push(sample),
+  });
+  await Promise.all([monitor.stop({ pollFinal: true }), monitor.stop({ pollFinal: true })]);
+  assert.equal(events.filter((event) => event.final).length, 1);
+});
+
 test('API failures emit unavailable without losing the last accumulated values', async () => {
   let call = 0;
   const events = [];
